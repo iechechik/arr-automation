@@ -541,6 +541,92 @@ def rewrite_items(root, season, need, series):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+# ======================================================================
+# Защита от однофамильцев: другой сериал с тем же названием
+# Sonarr год из заголовка раздачи не проверяет, а названия у «двойников» совпадают
+# (рус. и англ. имя одинаковые), поэтому отсеиваем их здесь по году и числу серий.
+# ======================================================================
+YEAR_FILTER = os.environ.get("YEAR_FILTER", "true").lower() == "true"
+YEAR_TOLERANCE = int(os.environ.get("YEAR_TOLERANCE", "0"))
+EP_OVERFLOW_SLACK = int(os.environ.get("EP_OVERFLOW_SLACK", "-1"))   # -1 = проверка выключена
+
+_Y = r'((?:19|20)\d{2})'
+# [2025, ...]  (2026)  [2026]  [1978-1979]
+YEAR_BRACKET_RE = re.compile(r'[\[(]\s*' + _Y + r'(?:\s*[-–]\s*' + _Y + r')?\s*[,;\])]')
+# " - 2026 " (Kinozal)  " - 1978-1979 "
+YEAR_DASH_RE = re.compile(r'(?<=\s)[-–]\s+' + _Y + r'(?:\s*[-–]\s*' + _Y + r')?(?=\s|$)')
+
+
+def release_years(title):
+    """Все годы/диапазоны лет, найденные в заголовке: [(от, до), ...]."""
+    out = []
+    for rx in (YEAR_BRACKET_RE, YEAR_DASH_RE):
+        for m in rx.finditer(title):
+            a = int(m.group(1))
+            b = int(m.group(2) or a)
+            out.append((min(a, b), max(a, b)))
+    return out
+
+
+def series_years(series, episodes, season):
+    """Годы, которые может нести честная раздача: год сериала + годы выхода серий сезона."""
+    years = set()
+    if series.get("year"):
+        years.add(int(series["year"]))
+    for e in episodes:
+        if e.get("seasonNumber") == season:
+            y = (e.get("airDate") or e.get("airDateUtc") or "")[:4]
+            if y.isdigit():
+                years.add(int(y))
+    return years
+
+
+def foreign_reason(title, series, episodes, season):
+    """Причина, по которой раздача — не этот сериал; None — оставляем."""
+    ok = series_years(series, episodes, season)
+    ys = release_years(title)
+    if ys and ok:
+        tol = YEAR_TOLERANCE
+        if not any(a - tol <= y <= b + tol for a, b in ys for y in ok):
+            return "год %s, у сериала %s" % (
+                "/".join("%d" % a if a == b else "%d-%d" % (a, b) for a, b in ys),
+                ",".join(str(y) for y in sorted(ok)))
+    base = title
+    if CYR_RE.search(title):
+        try:
+            base = normalize_title(title)
+        except Exception:
+            base = title
+    span = episode_span(base, season)
+    if span:
+        known = [e["episodeNumber"] for e in episodes
+                 if e.get("seasonNumber") == season and e.get("episodeNumber")]
+        if EP_OVERFLOW_SLACK >= 0 and known and max(span[2]) > max(known) + EP_OVERFLOW_SLACK:
+            return "в раздаче серий до %d, в сезоне у Sonarr %d" % (max(span[2]), max(known))
+    return None
+
+
+def drop_foreign_items(root, series, episodes, season):
+    """Удаляет из ленты раздачи чужих сериалов. Возвращает, сколько удалено."""
+    channel = root.find("channel")
+    if channel is None:
+        return 0
+    dropped = 0
+    for item in list(channel.findall("item")):
+        el = item.find("title")
+        title = (el.text or "") if el is not None else ""
+        try:
+            why = foreign_reason(title, series, episodes, season)
+        except Exception as e:
+            log(f"[FOREIGN] error on «{title[:80]}»: {type(e).__name__}: {e}", level=0)
+            continue
+        if why:
+            channel.remove(item)
+            dropped += 1
+            log(f"[FOREIGN] выбрасываем «{title[:90]}» — {why}", level=0)
+    return dropped
+
+
 # --- Proxy handler ---
 async def handle_request(request: web.Request) -> web.Response:
     path_qs = request.path_qs
@@ -596,6 +682,23 @@ async def handle_request(request: web.Request) -> web.Response:
     if root is None or not titles:
         return web.Response(body=content, status=status, content_type=content_type)
 
+    # Защита от однофамильцев (см. блок выше): чужие раздачи убираем до всего остального
+    foreign = 0
+    if YEAR_FILTER and query_season is not None:
+        try:
+            q_title = request.query.get("q", "")
+            f_series = match_series(q_title, await sonarr_series()) if q_title else None
+            if f_series:
+                f_eps = await sonarr_episodes(f_series["id"])
+                if f_eps:
+                    foreign = drop_foreign_items(root, f_series, f_eps, query_season)
+                    if foreign:
+                        titles = [(t, t.text) for t in
+                                  (i.find("title") for i in root.iter("item"))
+                                  if t is not None and t.text]
+        except Exception as e:
+            log(f"[FOREIGN] error: {type(e).__name__}: {e}", level=0)
+
     # Сезонный поиск (season есть, ep нет): вместо пака целиком отдаём
     # только те серии, которых нет в библиотеке Sonarr.
     if query_season is not None and query_ep is None:
@@ -647,6 +750,10 @@ async def handle_request(request: web.Request) -> web.Response:
                 log(f"    → «{normalized[:120]}»", level=0)
 
     if not mapping:
+        if foreign:
+            return web.Response(
+                body=ET.tostring(root, encoding="utf-8", xml_declaration=True),
+                status=200, content_type="application/xml")
         return web.Response(body=content, status=status, content_type=content_type)
 
     new_xml = replace_titles_and_sizes(root, mapping, size_divisors)
