@@ -128,7 +128,8 @@ async def llm_resolve_term(term, prefetched=None):
     """Спрашивает LLM оригинальные названия сериалов по поисковому запросу.
 
     При любой ошибке / таймауте / мусоре возвращает [].
-    Успешные ответы (включая пустые) кэшируются на LLM_CACHE_TTL.
+    Кэшируются только ответы с вариантами: пустой ответ не запоминаем,
+    иначе одна неудача модели «залипает» на весь LLM_CACHE_TTL.
     Вызов, разбор ответа и кэш — в общем модуле (arr_common).
     """
     return await arr_common.llm_resolve_term(http_session, term, llm_cache, LLM_PROMPT,
@@ -169,9 +170,11 @@ def _title_check(sources, cand_name, cand_orig):
         if not a:
             continue
         for b in cands:
-            if a == b or b in a:
+            # Границы слов обязательны: иначе «united states of tara» содержит
+            # «ted» и чужой сериал считается своим.
+            if a == b or f" {b} " in f" {a} ":
                 return True
-            if a in b:
+            if f" {a} " in f" {b} ":
                 verdicts.append(False)
                 break
         else:
@@ -207,7 +210,7 @@ async def _tmdb_detail(tmdb_id):
         f"&append_to_response=images"
         f"&include_image_language=ru,en"
     )
-    async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=False) as r:
+    async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=True) as r:
         if r.status != 200:
             body = await r.read()
             log_err(f"[TMDB/tv] tmdbId={tmdb_id} HTTP {r.status} | "
@@ -232,7 +235,7 @@ async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
 
         try:
             async with http_session.get(find_url, headers=FAKE_HEADERS,
-                                        timeout=10, ssl=False) as r:
+                                        timeout=10, ssl=True) as r:
                 if r.status != 200:
                     body = await r.read()
                     log_err(f"[TMDB/find] tvdbId={tvdb_id} HTTP {r.status} | "
@@ -258,6 +261,7 @@ async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
         # Treasure Island»). Лучше не перевести, чем подменить сериал.
         tmdb_id = None
         res = None
+        all_checked = True          # все кандидаты проверены, обрывов не было
         for cand in tv_results[:3]:
             cand_id = cand.get('id')
             if not cand_id:
@@ -266,8 +270,10 @@ async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
                 cand_res = await _tmdb_detail(cand_id)
             except Exception as e:
                 log_err(f"[TMDB/tv-EXC] tmdbId={cand_id}: {type(e).__name__}: {e or '(no message)'}")
+                all_checked = False
                 continue
             if not isinstance(cand_res, dict):
+                all_checked = False
                 continue
 
             t_ok = _title_check([original_title] + list(alt_titles or []),
@@ -296,6 +302,14 @@ async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
         if not tmdb_id:
             log(f"  ├─ [TMDB] tvdbId={tvdb_id} «{original_title}» — подходящей записи нет, "
                 f"оставляем TVDB", level=1)
+            # Двойники («Treasure Island» ↔ «Celebrity Treasure Island») иначе
+            # перепроверяются при каждом обновлении сериала: find + до трёх detail.
+            # Кэшируем отказ только если проверка была полной (не 429/обрыв).
+            if all_checked:
+                arr_common.mark_no(tmdb_cache, tvdb_id)
+            else:
+                log(f"  ├─ [TMDB] tvdbId={tvdb_id}: проверка неполная — отказ не кэшируем",
+                    level=2)
             return None
         log(f"  ├─ [TMDB] tvdbId={tvdb_id} → tmdbId={tmdb_id}", level=2)
     if not isinstance(res, dict):
@@ -335,6 +349,9 @@ async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
     data = {
         't': translated_title,
         'o': overview or None,
+        # проверенный (название+год) id: серии должны браться из той же записи,
+        # а не из повторного find по found[0]
+        'i': tmdb_id,
         'p': final_path or None,
         '_why':  chosen_why,
         '_vote': vote_str,
@@ -401,7 +418,7 @@ import datetime as _dt
 
 EP_FILL_LANGS = {"rus": "ru-RU"}      # язык Skyhook -> язык TMDb
 EP_SEASON_TTL = int(os.environ.get("EP_SEASON_TTL", str(6 * 3600)))
-_tmdb_ids = {}                        # tvdbId -> tmdbId
+_tmdb_ids = {}                        # tvdbId -> (ts, tmdbId|None)
 _tmdb_seasons = {}                    # (tmdbId, season, lang) -> (ts, {номер: {...}})
 TBA_RE = re.compile(r'^\s*(?:tba|tbd)?\s*$', re.I)
 PLACEHOLDER_RE = re.compile(r'^\s*(?:серия|эпизод|episode)\s*\d+\s*$', re.I)
@@ -416,14 +433,17 @@ def _near(a, b):
 
 
 async def get_tmdb_id(tvdb_id):
+    """tmdbId по tvdbId для серий. Это РЕЗЕРВНЫЙ путь: если в кэше есть
+    проверенный (название+год) id, fill_episodes берёт его."""
     tid = str(tvdb_id)
-    if tid in _tmdb_ids:
-        return _tmdb_ids[tid]
+    hit = _tmdb_ids.get(tid)
+    if hit and time.time() - hit[0] < EP_SEASON_TTL:
+        return hit[1]
     url = (f"https://api.themoviedb.org/3/find/{tid}"
            f"?api_key={TMDB_API_KEY}&external_source=tvdb_id")
     async with throttle:
         try:
-            async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=False) as r:
+            async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=True) as r:
                 if r.status != 200:
                     log_err(f"[TMDB/find-ep] tvdbId={tid} HTTP {r.status}")
                     return None
@@ -433,9 +453,11 @@ async def get_tmdb_id(tvdb_id):
             return None
     found = res.get('tv_results') or []
     if not found:
+        _tmdb_ids[tid] = (time.time(), None)     # «нет в TMDb» не переспрашиваем каждый раз
         return None
-    _tmdb_ids[tid] = found[0].get('id')
-    return _tmdb_ids[tid]
+    cand_id = found[0].get('id')
+    _tmdb_ids[tid] = (time.time(), cand_id)
+    return cand_id
 
 
 async def get_tmdb_season(tmdb_id, season, lang):
@@ -447,7 +469,7 @@ async def get_tmdb_season(tmdb_id, season, lang):
            f"?api_key={TMDB_API_KEY}&language={lang}")
     async with throttle:
         try:
-            async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=False) as r:
+            async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=True) as r:
                 if r.status == 404:      # такого сезона в TMDb нет (ещё не вышел) — не ошибка
                     _tmdb_seasons[key] = (time.time(), {})
                     return {}
@@ -479,7 +501,10 @@ async def fill_episodes(item, tvdb_id, tmdb_lang):
     if not bad:
         return
     log(f"  [EPISODES] ключи эпизода: {sorted(bad[0].keys())}", level=2)
-    tmdb_id = await get_tmdb_id(tvdb_id)
+    cached = tmdb_cache.get(str(tvdb_id))
+    tmdb_id = cached.get('i') if isinstance(cached, dict) else None
+    if not tmdb_id:
+        tmdb_id = await get_tmdb_id(tvdb_id)
     if not tmdb_id:
         log(f"  [EPISODES] tvdbId={tvdb_id}: нет в TMDb — серии не трогаем", level=1)
         return
@@ -769,52 +794,57 @@ async def handle_request(request):
     for item in all_items[:ENRICH_LIMIT]:
         if not isinstance(item, dict):
             continue
-        tid        = str(item.get('tvdbId', ''))
-        orig_title = item.get('title', '?')
+        # fail-open: один кривой элемент не должен ронять ответ Sonarr
+        # (500 здесь = «сериал не обновился» и «поиск не работает»)
+        try:
+            tid        = str(item.get('tvdbId', ''))
+            orig_title = item.get('title', '?')
 
-        if arr_common.is_no(tmdb_cache.get(tid)):
-            skipped.append(orig_title)
-            continue
+            if arr_common.is_no(tmdb_cache.get(tid)):
+                skipped.append(orig_title)
+                continue
 
-        ru = tmdb_cache[tid]
-        if not isinstance(ru, dict):
-            log_err(f"[CACHE] tvdbId={tid}: запись не того типа "
-                    f"({type(ru).__name__}) — пропуск")
-            skipped.append(orig_title)
-            continue
+            ru = tmdb_cache[tid]
+            if not isinstance(ru, dict):
+                log_err(f"[CACHE] tvdbId={tid}: запись не того типа "
+                        f"({type(ru).__name__}) — пропуск")
+                skipped.append(orig_title)
+                continue
 
-        if ru.get('t'):
-            item['title'] = ru['t']
-            if 'alternateTitles' in item:
-                if not any(t.get('title') == ru['t']
-                           for t in item['alternateTitles']):
-                    item['alternateTitles'].append(
-                        {'title': ru['t'], 'source': 'TMDB_Proxy'}
-                    )
+            if ru.get('t'):
+                item['title'] = ru['t']
+                alts = item.get('alternateTitles')
+                if isinstance(alts, list):
+                    if not any(isinstance(t, dict) and t.get('title') == ru['t']
+                               for t in alts):
+                        alts.append({'title': ru['t'], 'source': 'TMDB_Proxy'})
 
-        if ru.get('o'):
-            item['overview'] = ru['o']
+            if ru.get('o'):
+                item['overview'] = ru['o']
 
-        poster_res = "—"
-        if ru.get('p'):
-            new_url = f"https://{PROXY_HOST}/tmdb_proxy/t/p/original/{ru['p']}"
-            # подстановка постера — в общем модуле: замена на месте,
-            # тип картинки сравнивается без учёта регистра
-            replaced_count, old_url = arr_common.set_poster(
-                item, new_url, fill_all_keys=True, create_if_missing=True)
+            poster_res = "—"
+            if ru.get('p'):
+                new_url = f"https://{PROXY_HOST}/tmdb_proxy/t/p/original/{ru['p']}"
+                # подстановка постера — в общем модуле: замена на месте,
+                # тип картинки сравнивается без учёта регистра
+                replaced_count, old_url = arr_common.set_poster(
+                    item, new_url, fill_all_keys=True, create_if_missing=True)
 
-            if replaced_count == 0:
-                poster_res = f"[{ru.get('_why')}] vote={ru.get('_vote')} (new)"
-                log(f"  ├─ [POSTER-NEW] {new_url}", level=2)
-            else:
-                poster_res = f"[{ru.get('_why')}] vote={ru.get('_vote')} (x{replaced_count})"
-                log(f"  ├─ [POSTER] Было : {old_url}", level=2)
-                log(f"  ├─ [POSTER] Стало: {new_url}", level=2)
+                if replaced_count == 0:
+                    poster_res = f"[{ru.get('_why')}] vote={ru.get('_vote')} (new)"
+                    log(f"  ├─ [POSTER-NEW] {new_url}", level=2)
+                else:
+                    poster_res = f"[{ru.get('_why')}] vote={ru.get('_vote')} (x{replaced_count})"
+                    log(f"  ├─ [POSTER] Было : {old_url}", level=2)
+                    log(f"  ├─ [POSTER] Стало: {new_url}", level=2)
 
-        translated.append(
-            f"«{orig_title}» → «{item.get('title', orig_title)}»  "
-            f"poster={poster_res}"
-        )
+            translated.append(
+                f"«{orig_title}» → «{item.get('title', orig_title)}»  "
+                f"poster={poster_res}"
+            )
+        except Exception as e:
+            log_err(f"[ENRICH] {type(e).__name__}: {e or '(no message)'} — "
+                    f"элемент «{item.get('title', '?')}» отдан без обогащения")
 
     if translated:
         log(f"  [OK] Переведено {len(translated)}/"

@@ -51,6 +51,18 @@ def log_err(msg):
 
 
 # ---------------------------------------------------------------------------
+# Секреты в логах
+# ---------------------------------------------------------------------------
+
+_SECRET_IN_URL = re.compile(r"((?:api_key|apikey|api-key|x-api-key)=)[^&\s]+", re.I)
+
+
+def mask_secret(text):
+    """Вырезает ключи из URL/строки перед записью в лог."""
+    return _SECRET_IN_URL.sub(r"\1***", str(text or ""))
+
+
+# ---------------------------------------------------------------------------
 # JSON-кэш в файле
 # ---------------------------------------------------------------------------
 
@@ -290,7 +302,7 @@ async def serve_tmdb_image(request, session, cache_dir, fake_headers, img_path):
         log(f"[IMG-HEAD] {target_url}", level=2)
         try:
             async with session.head(target_url, headers=fake_headers,
-                                    timeout=10, ssl=False) as r:
+                                    timeout=10, ssl=True) as r:
                 return web.Response(status=r.status)
         except Exception as e:
             log_err(f"[IMG-HEAD] {img_path}: {type(e).__name__}: {e or '(no message)'}")
@@ -305,7 +317,7 @@ async def serve_tmdb_image(request, session, cache_dir, fake_headers, img_path):
     log(f"[IMG] {target_url} (Загрузка с TMDB...)", level=2)
     try:
         async with session.get(target_url, headers=fake_headers,
-                               timeout=20, ssl=False) as r:
+                               timeout=20, ssl=True) as r:
             if r.status != 200:
                 log_err(f"[IMG] HTTP {r.status} for {img_path}")
                 return web.Response(status=r.status)
@@ -610,6 +622,9 @@ def build_candidates(term, results, limit=4):
     return out[:limit]
 
 
+_CYRILLIC = re.compile(r"[а-яё]", re.I)
+
+
 def needs_refinement(term, items):
     """Нужно ли уточнять исходную выдачу. Возвращает (bool, причина для лога)."""
     if not items:
@@ -617,6 +632,10 @@ def needs_refinement(term, items):
     if matches_any(term, items):
         return False, "совпало сразу, поиск и LLM не нужны"
     if not looks_descriptive(term):
+        # Кириллический запрос — это русское название, а не описание: SkyHook
+        # по нему отдаёт случайную выдачу, и «доверять» ей нельзя.
+        if _CYRILLIC.search(term or ""):
+            return True, "кириллический запрос без совпадений — уточняем"
         return False, "сверить нечем, но запрос похож на название — доверяем исходной выдаче"
     return True, "описательный запрос, ищем в интернете"
 
@@ -911,21 +930,39 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
         "Authorization": f"Bearer {FREELMAPI_KEY}",
     }
 
-    try:
-        async with session.post(
-            FREELMAPI_CHAT_URL, json=payload, headers=headers,
-            timeout=FREELMAPI_TIMEOUT,
-        ) as r:
-            routed_via = r.headers.get("X-Routed-Via", "")
-            if r.status != 200:
-                body = await r.read()
-                log_err(f"[LLM] HTTP {r.status} | "
-                        f"{body[:200].decode('utf-8', errors='replace')}")
-                return []
-            data = await r.json()
-    except Exception as e:
-        log_err(f"[LLM] {type(e).__name__}: {e or '(no message)'}")
-        return []
+    routed_via = ""
+
+    async def _post(p, what):
+        """POST в шлюз. Возвращает data или None (не-200 или исключение)."""
+        nonlocal routed_via
+        try:
+            async with session.post(
+                FREELMAPI_CHAT_URL, json=p, headers=headers,
+                timeout=FREELMAPI_TIMEOUT,
+            ) as r:
+                routed_via = r.headers.get("X-Routed-Via", "") or routed_via
+                if r.status != 200:
+                    body = await r.read()
+                    log_err(f"[LLM] {what}: HTTP {r.status} | "
+                            f"{body[:200].decode('utf-8', errors='replace')}")
+                    return None
+                return await r.json()
+        except Exception as e:
+            log_err(f"[LLM] {what}: {type(e).__name__}: {e or '(no message)'}")
+            return None
+
+    retry_payload = dict(payload)
+    retry_payload.pop("tools", None)
+    retry_payload["temperature"] = 0.0
+
+    data = await _post(payload, "запрос с tools")
+    if data is None:
+        # Часть бесплатных роутеров отвечает 400 на само поле tools —
+        # раньше такой запрос терялся целиком, без единой попытки без tools.
+        log(f"[LLM] «{term}» — повтор без tools после ошибки шлюза", level=1)
+        data = await _post(retry_payload, "повтор без tools")
+        if data is None:
+            return []
 
     # Наблюдаемость: куда реально ушёл запрос
     if "google" in routed_via.lower():
@@ -944,23 +981,13 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
         routed = data.get("_routed_via") if isinstance(data, dict) else "?"
         log(f"[LLM] Пустой ответ модели {model} (routed={routed}) — повтор без tools",
             level=1)
-        retry_payload = dict(payload)
-        retry_payload.pop("tools", None)
-        retry_payload["temperature"] = 0.0
-        try:
-            async with session.post(
-                FREELMAPI_CHAT_URL, json=retry_payload, headers=headers,
-                timeout=FREELMAPI_TIMEOUT,
-            ) as r2:
-                if r2.status == 200:
-                    data2 = await r2.json()
-                    raw = extract_llm_text(data2)
-                    if raw.strip() in ("{}", "[]", "null", '""', "{ }"):
-                        raw = ""
-                    if raw:
-                        log(f"[LLM] повтор дал ответ: {raw!r}", level=1)
-        except Exception as e:
-            log_err(f"[LLM] повтор упал: {type(e).__name__}: {e or '(no message)'}")
+        data2 = await _post(retry_payload, "повтор без tools (пустой ответ)")
+        if data2 is not None:
+            raw = extract_llm_text(data2)
+            if raw.strip() in ("{}", "[]", "null", '""', "{ }"):
+                raw = ""
+            if raw:
+                log(f"[LLM] повтор дал ответ: {raw!r}", level=1)
 
     if not raw:
         log_err(f"[LLM] «{term}» — модель не дала текста ни с первого раза, ни с повтора")

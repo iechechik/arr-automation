@@ -127,16 +127,24 @@ async def llm_resolve_term(term, prefetched=None):
 # TMDB: получение русских данных
 # ---------------------------------------------------------------------------
 
+# Версия схемы записи кэша. 2 — 't' хранит ТОЛЬКО локализованное название;
+# старые записи писали туда английское и затирали русское название в Radarr.
+RADARR_CACHE_VERSION = 2
+
+
 async def get_ru_data(tmdb_id):
     if not tmdb_id:
         return None
 
     cached = radarr_cache.get(tmdb_id)
+    stale_schema = (isinstance(cached, dict) and not arr_common.is_no(cached)
+                    and cached.get('_v') != RADARR_CACHE_VERSION)
     # запись без русского описания переспрашиваем раз в EMPTY_REASK (старые записи без _ts — сразу)
     stale_empty = (isinstance(cached, dict) and 'o' in cached
                    and not (cached.get('o') or '').strip()
                    and time.time() - cached.get('_ts', 0) > EMPTY_REASK)
-    if not arr_common.should_ask(radarr_cache, tmdb_id) and not stale_empty:
+    if (not arr_common.should_ask(radarr_cache, tmdb_id)
+            and not stale_empty and not stale_schema):
         log(f"  [CACHE] Найдено в текстовом кэше tmdbId={tmdb_id}", level=2)
         return cached
 
@@ -147,12 +155,12 @@ async def get_ru_data(tmdb_id):
         f"&append_to_response=images"
         f"&include_image_language=ru,en"
     )
-    log(f"  ├─ [TMDB] GET {url}", level=2)
+    log(f"  ├─ [TMDB] GET {arr_common.mask_secret(url)}", level=2)
 
     try:
         # throttle: как у sonarr — не больше 10 обращений к TMDb сразу
         async with throttle, http_session.get(url, headers=FAKE_HEADERS,
-                                             timeout=10, ssl=False) as r:
+                                             timeout=10, ssl=True) as r:
             body = await r.read()
             if r.status == 404:
                 log_err(f"[TMDB] ID={tmdb_id} нет у TMDb (404) — запоминаем на 90 дней")
@@ -165,8 +173,14 @@ async def get_ru_data(tmdb_id):
                 return None
             res = json.loads(body)
 
-        title    = res.get('title', '—')
+        title    = res.get('title', '') or ''
         overview = res.get('overview', '')
+        # Если TMDb не знает русского перевода, title == original_title.
+        # Подставлять его нельзя: русское название Radarr затрётся английским
+        # (у Sonarr эта защита была, у Radarr — нет).
+        orig_title = (res.get('original_title') or '').strip()
+        localized = title if (title and orig_title
+                              and title.strip().lower() != orig_title.lower()) else None
 
         # выбор постера (ru -> без языка -> en) — в общем модуле
         poster = arr_common.pick_poster(res)
@@ -184,12 +198,13 @@ async def get_ru_data(tmdb_id):
             log(f"  ├─ [TMDB] Постеров нет, fallback poster_path: {final_path}", level=2)
 
         data = {
-            't': title,
+            't': localized,
             'o': overview,
             'p': final_path or None,
             '_why': chosen_why,
             '_vote': vote_str,
             '_ts': time.time(),
+            '_v': RADARR_CACHE_VERSION,
         }
         radarr_cache[tmdb_id] = data
         radarr_cache.save()
@@ -218,7 +233,7 @@ async def get_en_overview(tmdb_id):
            f"?api_key={TMDB_API_KEY}&language=en-US")
     try:
         async with throttle, http_session.get(url, headers=FAKE_HEADERS,
-                                             timeout=10, ssl=False) as r:
+                                             timeout=10, ssl=True) as r:
             if r.status != 200:
                 log_err(f"[TMDB/en] ID={tmdb_id} HTTP {r.status}")
                 return hit[1] if hit else ""
@@ -258,7 +273,9 @@ async def handle_request(request):
         and request.path.startswith("/v1/search")
         and request.method == "GET"
     )
-    original_term = (request.query.get('q', '') or '').replace('+', ' ') if is_radarr_search else ''
+    # aiohttp уже раскодировал query: '+' здесь настоящий плюс (C++),
+    # повторная замена портила название в 'C'.
+    original_term = (request.query.get('q', '') or '') if is_radarr_search else ''
 
     log_sep(level=2)
     if is_radarr_search and original_term:
