@@ -5,7 +5,8 @@
 #   - выбор постера TMDb (ru -> без языка -> en) и подстановка его в картинки;
 #   - прокси картинок TMDb с локальным кэшем;
 #   - JSON-кэши (атомарная запись);
-#   - вызов LLM и разбор её ответа.
+#   - вызов LLM и разбор её ответа;
+#   - поиск через Tavily (через FreeLLMAPI /v1/search).
 # Специфика сервиса (адреса, откуда берём id, формат ответа) остаётся
 # в sonarr_proxy.py / radarr_proxy.py.
 #
@@ -324,6 +325,355 @@ async def serve_tmdb_image(request, session, cache_dir, fake_headers, img_path):
 
 
 # ---------------------------------------------------------------------------
+# Tavily: поиск через FreeLLMAPI /v1/search
+# ---------------------------------------------------------------------------
+
+# Единственное место, где читаются настройки FreeLLMAPI. Адреса чата и поиска
+# выводятся из одной базы — разъехаться не могут.
+FREELMAPI_URL            = os.environ.get("FREELMAPI_URL", "http://freellmapi:3001").rstrip("/")
+FREELMAPI_KEY            = os.environ.get("FREELMAPI_KEY", "").strip()
+FREELMAPI_MODEL          = os.environ.get("FREELMAPI_MODEL", "auto").strip() or "auto"
+FREELMAPI_TIMEOUT        = float(os.environ.get("FREELMAPI_TIMEOUT", "15.0"))
+FREELMAPI_MAX_VARIANTS   = int(os.environ.get("FREELMAPI_MAX_VARIANTS", "3"))
+
+FREELMAPI_CHAT_URL       = FREELMAPI_URL + "/v1/chat/completions"
+FREELMAPI_SEARCH_URL     = (os.environ.get("FREELMAPI_SEARCH_URL", "").strip()
+                            or FREELMAPI_URL + "/v1/search")
+
+# Сколько результатов поиска тащим в промпт
+SEARCH_MAX_RESULTS       = int(os.environ.get("SEARCH_MAX_RESULTS", "5"))
+
+# Кэш результатов поиска: успешные держим долго, промахи — коротко, чтобы не
+# жечь бесплатные кредиты на повторных запросах одной и той же строки.
+SEARCH_POS_TTL = int(os.environ.get("SEARCH_CACHE_TTL", 7 * 24 * 3600))
+SEARCH_NEG_TTL = int(os.environ.get("SEARCH_CACHE_NEG_TTL", 15 * 60))
+
+SEARCH_CACHE = None          # arr_common.JsonCache, ставится из прокси
+
+
+def set_search_cache(cache):
+    """Подключить кэш поиска. Без него поиск работает как раньше."""
+    global SEARCH_CACHE
+    SEARCH_CACHE = cache
+
+
+def _search_cache_key(query):
+    return " ".join((query or "").lower().replace("ё", "е").split())
+
+
+def _search_cache_get(query):
+    if SEARCH_CACHE is None:
+        return None
+    entry = SEARCH_CACHE.get(_search_cache_key(query))
+    if not isinstance(entry, dict):
+        return None
+    results = entry.get("r")
+    if not isinstance(results, list):
+        return None
+    try:
+        age = _now_ts() - int(entry.get("ts", 0))
+    except Exception:
+        return None
+    ttl = SEARCH_POS_TTL if results else SEARCH_NEG_TTL
+    if age > ttl:
+        return None
+    log(f"[SEARCH-CACHE] «{query}» → {len(results)} результатов "
+        f"(возраст {age // 60} мин)", level=1)
+    return results
+
+
+def _search_cache_put(query, results):
+    if SEARCH_CACHE is None:
+        return
+    SEARCH_CACHE[_search_cache_key(query)] = {"r": results, "ts": _now_ts()}
+    SEARCH_CACHE.save()
+
+
+async def search_via_freellmapi(session, query, max_results=None):
+    """Веб-поиск через FreeLLMAPI /v1/search.
+
+    Ключи поисковых движков (Tavily, Firecrawl, …) лежат в дашборде FreeLLMAPI,
+    прокси их не знает и не должен. Если движков нет, сервис честно ответит
+    ошибкой — вернём пусто и продолжим без поиска.
+    """
+    if not query:
+        return []
+
+    if max_results is None:
+        max_results = SEARCH_MAX_RESULTS
+
+    cached = _search_cache_get(query)
+    if cached is not None:
+        return cached
+
+    payload = {
+        "query": query,
+        "max_results": max_results,
+    }
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if FREELMAPI_KEY:
+        headers["Authorization"] = f"Bearer {FREELMAPI_KEY}"
+
+    try:
+        async with session.post(
+            FREELMAPI_SEARCH_URL,
+            json=payload,
+            headers=headers,
+            timeout=10,
+        ) as r:
+            if r.status != 200:
+                body = await r.read()
+                log_err(f"[SEARCH] HTTP {r.status} | "
+                        f"{body[:200].decode('utf-8', errors='replace')}")
+                return []
+            data = await r.json()
+    except Exception as e:
+        log_err(f"[SEARCH] {type(e).__name__}: {e or '(no message)'}")
+        return []
+
+    results = data.get("results") or data.get("organic") or []
+    if not results:
+        log(f"[SEARCH] «{query}» → 0 результатов", level=2)
+        _search_cache_put(query, [])
+        return []
+
+    cleaned = []
+    for item in results[:max_results]:
+        if isinstance(item, dict):
+            # Провайдеры поиска называют поля по-разному:
+            # Tavily — url/content, SERP — link/snippet, Exa — text.
+            cleaned.append({
+                "title": (item.get("title") or item.get("name") or "").strip(),
+                "url": (item.get("url") or item.get("link") or "").strip(),
+                "content": (item.get("content") or item.get("snippet")
+                            or item.get("description") or item.get("text") or "").strip(),
+            })
+
+    log(f"[SEARCH] «{query}» → {len(cleaned)} результатов", level=1)
+    _search_cache_put(query, cleaned)
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# ЛЕСТНИЦА УТОЧНЕНИЯ ПОИСКА (общая для sonarr-proxy и radarr-proxy)
+# ---------------------------------------------------------------------------
+# Порядок: совпало сразу -> поиск в интернете -> кандидаты по правилам ->
+# проверка в базе своего arr -> LLM только если правила не совпали.
+
+_QUERY_STOPWORDS = {
+    "сериал", "сериала", "сериале", "сериалом", "фильм", "кино", "про",
+    "где", "который", "которая", "которые", "которого", "котором", "что",
+    "смотреть", "онлайн", "вышел", "вышла", "вышло", "новый", "новая",
+    "это", "его", "она", "они", "мне", "надо", "хочу", "найти", "по",
+}
+
+_YEAR_IN_TEXT = re.compile(r"\b(19|20)\d{2}\b")
+_ORIG_TITLE_RE = re.compile(
+    r"\((?:англ|ориг|оригинальное\s+название|original)[.:]?\s*([^)]{2,90})\)", re.I)
+_JUNK_IN_TITLE = re.compile(
+    r"\b(смотреть|онлайн|все\s+серии|сериал|фильм|hd|1080p|720p|трейлер)\b", re.I)
+_ARTICLE_LIKE = re.compile(
+    r"(список|подборк|топ[\s-]?\d|рейтинг|отзыв|реценз|обзор|лучшие|лучших|"
+    r"каталог|гид|новинк|что\s+посмотреть|как\s+смотреть|гид\s+по)", re.I)
+_JUNK_SOURCES = {"instagram", "twitter", "facebook", "youtube", "reddit", "tiktok",
+                 "telegram", "vk", "pinterest", "dzen", "rutube", "kinopoisk",
+                 "wikipedia", "википедия"}
+
+
+def norm_title(s):
+    """Нормализация названия: без года в скобках, пунктуации и регистра."""
+    s = (s or "").lower()
+    s = re.sub(r"\(\s*(19|20)\d{2}\s*\)", " ", s)
+    s = re.sub(r"[^\w\s]|_", " ", s, flags=re.UNICODE)
+    return " ".join(s.split())
+
+
+def _cmp_tokens(text):
+    """Значимые слова названия: без стоп-слов и цифр."""
+    return [t for t in norm_title(text).split()
+            if len(t) > 1 and t not in _QUERY_STOPWORDS and not t.isdigit()]
+
+
+def title_matches(query, item_title):
+    """Совпадает ли элемент выдачи с тем, что искали.
+
+    «Своё» — все значимые слова запроса есть в названии, либо наоборот, либо
+    пересечение хотя бы половина (минимум два слова). Одного случайного слова
+    мало: иначе на «Instagram» находится «Homeless on Instagram».
+    """
+    q = set(_cmp_tokens(query))
+    it_list = _cmp_tokens(item_title)
+    it = set(it_list)
+    if not q or not it:
+        return False
+    if len(q) == 1:
+        tok = next(iter(q))
+        return tok == it_list[0] or (tok in it and len(it_list) <= 2)
+    if q == it or q <= it or it <= q:
+        return True
+    return len(q & it) / float(len(q)) >= 0.5 and len(q & it) >= 2
+
+
+# Метаданные Radarr (api.radarr.video) отдают поля в PascalCase, SkyHook — в camelCase.
+_ITEM_TITLE_KEYS = ("title", "Title", "originalTitle", "OriginalTitle",
+                    "cleanTitle", "CleanTitle",
+                    "cleanOriginalTitle", "CleanOriginalTitle")
+_ITEM_ALT_KEYS = ("alternateTitles", "AlternativeTitles",
+                  "translations", "Translations")
+
+
+def matches_any(query, items, limit=8):
+    """Есть ли среди первых элементов выдачи хоть один «свой»."""
+    for it in (items or [])[:limit]:
+        if not isinstance(it, dict):
+            continue
+        parts = [str(it.get(k) or "") for k in _ITEM_TITLE_KEYS]
+        for key in _ITEM_ALT_KEYS:
+            for alt in (it.get(key) or []):
+                if isinstance(alt, dict):
+                    parts.append(str(alt.get("title") or alt.get("Title") or ""))
+                elif isinstance(alt, str):
+                    parts.append(alt)
+        if title_matches(query, " ".join(parts)):
+            return True
+    return False
+
+
+def looks_descriptive(term):
+    """Похоже ли на описание сюжета, а не на название."""
+    raw_tokens = [t for t in norm_title(term).split() if len(t) > 1]
+    toks = [t for t in raw_tokens if t not in _QUERY_STOPWORDS and not t.isdigit()]
+    if len(toks) >= 3:                      # «гном спас мир» — уже фраза
+        return True
+    if len(raw_tokens) - len(toks) >= 2:    # «сериал по стивенсону год»
+        return True
+    return False
+
+
+def clean_candidate_title(text):
+    """Из заголовка страницы делает название: без «— Википедия», скобок и мусора."""
+    t = str(text or "")
+    t = re.split(r"\s[—–|]\s|\s-\s", t, maxsplit=1)[0]
+    t = re.sub(r"\([^)]*\)", " ", t)
+    t = _JUNK_IN_TITLE.sub(" ", t)
+    t = re.sub(r"[«»\"']", "", t)
+    return " ".join(t.split()).strip(" -–—|,.")
+
+
+def build_candidates(term, results, limit=4):
+    """Кандидаты для поиска в базе arr, собранные из выдачи БЕЗ модели."""
+    year = None
+    m = _YEAR_IN_TEXT.search(term or "")
+    if m:
+        year = m.group(0)
+
+    out, seen = [], set()
+
+    def push(value):
+        v = (value or "").strip()
+        if len(v) < 2:
+            return
+        key = v.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(v)
+
+    for r in (results or []):
+        title = r.get("title") or ""
+        content = (r.get("content") or "")[:800]
+        y = year
+        if not y:
+            ym = _YEAR_IN_TEXT.search(title) or _YEAR_IN_TEXT.search(content)
+            if ym:
+                y = ym.group(0)
+
+        ru = clean_candidate_title(title)
+        om = _ORIG_TITLE_RE.search(title) or _ORIG_TITLE_RE.search(content)
+        orig = clean_candidate_title(om.group(1)) if om else None
+
+        for base in (ru, orig):
+            if not base or _ARTICLE_LIKE.search(base):
+                continue
+            if norm_title(base) in _JUNK_SOURCES:
+                continue
+            if len(_cmp_tokens(base)) > 5:      # длинная фраза — не название
+                continue
+            if y:
+                push(f"{base} {y}")
+            push(base)
+        if len(out) >= limit:
+            break
+
+    return out[:limit]
+
+
+def needs_refinement(term, items):
+    """Нужно ли уточнять исходную выдачу. Возвращает (bool, причина для лога)."""
+    if not items:
+        return True, "исходный запрос ничего не дал"
+    if matches_any(term, items):
+        return False, "совпало сразу, поиск и LLM не нужны"
+    if not looks_descriptive(term):
+        return False, "сверить нечем, но запрос похож на название — доверяем исходной выдаче"
+    return True, "описательный запрос, ищем в интернете"
+
+
+async def _probe_terms(terms, probe, label):
+    """Первый термин, который дал ХОТЬ ОДИН совпадающий элемент."""
+    for i, t in enumerate(terms or [], start=1):
+        try:
+            items = await probe(t)
+        except Exception as e:
+            log_err(f"{label} {i}] «{t}» — проверка упала: "
+                    f"{type(e).__name__}: {e or '(no message)'}")
+            continue
+        items = items or []
+        if not items:
+            log(f"  {label} {i}] «{t}» → 0 результатов", level=2)
+            continue
+        if matches_any(t, items):
+            log(f"  {label} {i}] «{t}» → совпало ({len(items)})", level=1)
+            return t, items
+        log(f"  {label} {i}] «{t}» → {len(items)} результат(ов), но ни один "
+            f"не совпал по названию", level=1)
+    return None, []
+
+
+async def refine_term(term, *, search, probe, llm, label="[RULES]"):
+    """Уточняет запрос: правила по выдаче поиска, LLM — только как фолбэк.
+
+    search(term)          -> [{"title","url","content"}]
+    probe(term)           -> [item, ...]     # поиск в базе своего arr
+    llm(term, prefetched) -> ["Название 2026", ...]
+    Возвращает (term, items, source) либо (None, [], "").
+    """
+    results = await search(term)
+    if results:
+        candidates = build_candidates(term, results)
+        log(f"{label} «{term}» — кандидатов из поиска: {len(candidates)}: "
+            f"{candidates}", level=1)
+        used, items = await _probe_terms(candidates, probe, label)
+        if used:
+            return used, items, "RULES"
+    else:
+        log(f"[SEARCH] «{term}» — поиск пуст", level=2)
+
+    variants = await llm(term, results or None)
+    if variants:
+        log(f"[LLM] «{term}» → {variants} (фолбэк после правил)", level=1)
+        used, items = await _probe_terms(variants, probe, "[LLM")
+        if used:
+            return used, items, "LLM"
+    else:
+        log(f"[LLM] «{term}» — вариантов не предложила", level=2)
+
+    return None, [], ""
+
+
+# ---------------------------------------------------------------------------
 # LLM: нормализация поискового запроса
 # ---------------------------------------------------------------------------
 
@@ -372,6 +722,43 @@ def _looks_like_garbage(s):
     if len(s.split()) > 12:
         return True
     return False
+
+
+def extract_llm_text(data):
+    """Достаёт текст ответа из разных форматов провайдеров.
+
+    FreeLLMAPI проксирует десятки моделей, и не все кладут ответ в
+    choices[0].message.content: часть отдаёт tool_calls, часть — legacy
+    choices[0].text, часть — свой объект. Возвращает "" если текста нет.
+    """
+    if not isinstance(data, dict):
+        return ""
+
+    choices = data.get("choices") or []
+    if isinstance(choices, list) and choices:
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        msg = first.get("message") or {}
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            for tc in (msg.get("tool_calls") or []):
+                fn = (tc or {}).get("function") or {}
+                args = fn.get("arguments")
+                if isinstance(args, str) and args.strip():
+                    return args.strip()
+                if isinstance(args, (dict, list)) and args:
+                    return json.dumps(args, ensure_ascii=False)
+        text = first.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+
+    for key in ("output", "response", "text", "content"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    return ""
 
 
 def parse_llm_variants(raw, original_term, max_variants):
@@ -459,18 +846,15 @@ def is_meaningful_term(term):
     return True
 
 
-async def llm_resolve_term(session, cfg, term, cache):
+async def llm_resolve_term(session, term, cache, prompt_template, prefetched=None):
     """Спрашивает LLM оригинальные названия по поисковому запросу.
 
-    cfg: enable, url, key, timeout, max_variants, prompt, model, plus_to_space.
-    cache: JsonCache(ttl=...) — удачные ответы (в том числе пустые) кэшируются.
+    prompt_template — строка с {term} и {max} (у сериалов и фильмов разные).
+    Если поиск дал результаты — они добавляются в промпт как контекст.
     При любой ошибке/таймауте/мусоре возвращает [].
     """
-    if not cfg.get("enable") or not term:
+    if not term:
         return []
-
-    if cfg.get("plus_to_space"):
-        term = term.replace("+", " ").strip()
 
     if not is_meaningful_term(term):
         log(f"[LLM] «{term}» — мусорный/короткий запрос, пропуск", level=2)
@@ -482,22 +866,57 @@ async def llm_resolve_term(session, cfg, term, cache):
         log(f"[LLM-CACHE] «{term}» → {variants} (из локального кэша)", level=1)
         return variants
 
+    # 1) Поиск: либо уже полученный снаружи, либо свой
+    search_results = list(prefetched or [])
+    if search_results:
+        log(f"[SEARCH] «{term}» — используем уже полученные результаты "
+            f"({len(search_results)}), повторно не ищем", level=2)
+    else:
+        try:
+            search_results = await search_via_freellmapi(session, term)
+        except Exception as e:
+            log_err(f"[SEARCH] ошибка при поиске: {type(e).__name__}: {e or '(no message)'}")
+
+    # 2) Формируем промпт: если есть результаты поиска — добавляем их как контекст
+    prompt = prompt_template.format(term=term, max=FREELMAPI_MAX_VARIANTS)
+    if search_results:
+        context_lines = ["\n\nРезультаты поиска в интернете:"]
+        for i, r in enumerate(search_results, 1):
+            context_lines.append(f"{i}. {r['title']}")
+            if r['content']:
+                # Обрезаем слишком длинные фрагменты, чтобы не раздувать промпт
+                snippet = r['content'][:300].replace('\n', ' ')
+                context_lines.append(f"   {snippet}")
+        prompt += "\n".join(context_lines)
+        prompt += "\n\nИспользуй эти результаты, чтобы определить оригинальное название сериала."
+        log(f"[LLM] «{term}» — поиск дал {len(search_results)} результатов, "
+            f"добавлены в промпт", level=1)
+
     payload = {
-        "model": cfg.get("model", "auto"),
-        "messages": [{"role": "user", "content": cfg["prompt"].format(term=term)}],
+        "model": FREELMAPI_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.2,
         "stop": ["\n\n"],
+        # google_search оставлен на случай, если FreeLLMAPI выберет Gemini.
+        # Для Tavily он не нужен, но не мешает.
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "google_search"}
+            }
+        ],
     }
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {cfg.get('key', '')}",
+        "Authorization": f"Bearer {FREELMAPI_KEY}",
     }
 
     try:
         async with session.post(
-            cfg["url"], json=payload, headers=headers,
-            timeout=cfg.get("timeout", 5.0),
+            FREELMAPI_CHAT_URL, json=payload, headers=headers,
+            timeout=FREELMAPI_TIMEOUT,
         ) as r:
+            routed_via = r.headers.get("X-Routed-Via", "")
             if r.status != 200:
                 body = await r.read()
                 log_err(f"[LLM] HTTP {r.status} | "
@@ -508,22 +927,58 @@ async def llm_resolve_term(session, cfg, term, cache):
         log_err(f"[LLM] {type(e).__name__}: {e or '(no message)'}")
         return []
 
-    try:
-        raw = data["choices"][0]["message"]["content"]
-    except Exception:
-        log_err(f"[LLM] Неожиданный формат ответа: {str(data)[:200]}")
+    # Наблюдаемость: куда реально ушёл запрос
+    if "google" in routed_via.lower():
+        log(f"[LLM-SEARCH] «{term}» ушёл в {routed_via} — grounding активен", level=1)
+    else:
+        log(f"[LLM-SEARCH] «{term}» ушёл в {routed_via or 'unknown'} — "
+            f"поиск не активен", level=2)
+
+    raw = extract_llm_text(data)
+    if raw.strip() in ("{}", "[]", "null", '""', "{ }"):
+        raw = ""
+    # Пустой ответ бесплатной модели — обычное дело (лимит, пустой content).
+    # Один повтор без tools и с temperature=0 часто проходит.
+    if not raw:
+        model = data.get("model") if isinstance(data, dict) else "?"
+        routed = data.get("_routed_via") if isinstance(data, dict) else "?"
+        log(f"[LLM] Пустой ответ модели {model} (routed={routed}) — повтор без tools",
+            level=1)
+        retry_payload = dict(payload)
+        retry_payload.pop("tools", None)
+        retry_payload["temperature"] = 0.0
+        try:
+            async with session.post(
+                FREELMAPI_CHAT_URL, json=retry_payload, headers=headers,
+                timeout=FREELMAPI_TIMEOUT,
+            ) as r2:
+                if r2.status == 200:
+                    data2 = await r2.json()
+                    raw = extract_llm_text(data2)
+                    if raw.strip() in ("{}", "[]", "null", '""', "{ }"):
+                        raw = ""
+                    if raw:
+                        log(f"[LLM] повтор дал ответ: {raw!r}", level=1)
+        except Exception as e:
+            log_err(f"[LLM] повтор упал: {type(e).__name__}: {e or '(no message)'}")
+
+    if not raw:
+        log_err(f"[LLM] «{term}» — модель не дала текста ни с первого раза, ни с повтора")
         return []
 
     log(f"[LLM-RAW] «{term}» -> {raw!r}", level=1)
 
-    variants = parse_llm_variants(raw, term, cfg.get("max_variants", 3))
+    variants = parse_llm_variants(raw, term, FREELMAPI_MAX_VARIANTS)
     if variants:
         log(f"[LLM] «{term}» → {variants}", level=1)
     else:
         log(f"[LLM] «{term}» → (нет вариантов)", level=2)
 
-    cache[term] = {"v": variants, "ts": int(datetime.now().timestamp())}
-    cache.save()
+    # Пустой ответ не кэшируем: бесплатная модель могла просто упереться в лимит.
+    # Иначе один неудачный вызов «залипает» на TTL кэша (30 дней).
+    if variants:
+        cache[term] = {"v": variants, "ts": int(datetime.now().timestamp())}
+        cache.save()
 
     return variants
 

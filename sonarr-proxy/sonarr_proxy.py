@@ -36,10 +36,6 @@ DEBUG_LEVEL = int(os.environ.get("DEBUG_LEVEL", "1"))
 
 # --- LLM ---
 ENABLE_LLM       = os.environ.get("ENABLE_LLM", "false").lower() == "true"
-LLM_URL          = os.environ.get("LLM_URL", "http://freellmapi:3001/v1/chat/completions")
-LLM_KEY          = os.environ.get("LLM_KEY", "")
-LLM_TIMEOUT      = float(os.environ.get("LLM_TIMEOUT", "5.0"))
-LLM_MAX_VARIANTS = int(os.environ.get("LLM_MAX_VARIANTS", "3"))
 
 # Хост sonarr-proxy — через него Sonarr запрашивает картинки.
 PROXY_HOST = "skyhook.sonarr.tv"
@@ -69,6 +65,12 @@ LLM_CACHE_FILE = "/app/llm_cache.json"
 LLM_CACHE_TTL  = 30 * 24 * 3600  # 30 дней в секундах
 llm_cache = arr_common.JsonCache(LLM_CACHE_FILE, kind="LLM-кэш", ttl=LLM_CACHE_TTL)
 
+# Кэш результатов веб-поиска: TMDb-кэш тут не поможет, а поиск стоит кредитов.
+SEARCH_CACHE_FILE = "/app/search_cache.json"
+search_cache = arr_common.JsonCache(SEARCH_CACHE_FILE, kind="Кэш поиска",
+                                    ttl=arr_common.SEARCH_POS_TTL)
+arr_common.set_search_cache(search_cache)
+
 
 # ---------------------------------------------------------------------------
 # ЛОГИРОВАНИЕ
@@ -97,53 +99,124 @@ arr_common.configure(log, log_err)
 
 LLM_PROMPT = """Ты — определитель названий сериалов.
 
-Пользователь вводит поисковую строку для сериала. Она может быть на любом языке,
-с опечатками, транслитом, неполной или описывать сюжет по смыслу.
+Пользователь вводит поисковую строку. Она может быть на любом языке, с опечатками,
+транслитом, неполной или описывать сюжет по смыслу.
 
-Верни РОВНО ОДНО оригинальное название сериала на ЯЗЫКЕ ПРОИСХОЖДЕНИЯ
-(на языке, на котором сериал был снят), НЕ перевод и НЕ локализованное название.
+Задача: определить сериал и вернуть до {max} вариантов названия для поиска в индексаторах.
+Порядок — от самого точного к самому общему:
+1. Название на языке происхождения (как сериал называется в оригинале), с годом, если год
+   известен из запроса или из результатов поиска: «Название 2026».
+2. Русское локализованное название с годом: «Название 2026».
+3. Название без года — только если год так и не определился.
 
-ВАЖНО: русское название сериала часто НЕ является дословным переводом
-оригинала. Оно может быть придумано российскими локализаторами и не иметь
-общих слов с оригинальным названием. Поэтому при поиске НЕ опирайся на
-дословный перевод — вспоминай, какому известному сериалу соответствует
-такое русское название.
+Русское название часто придумано локализаторами и не является дословным переводом —
+не опирайся на дословный перевод, вспоминай, какому известному сериалу оно соответствует.
+
+Если в запросе или в результатах поиска есть год — он обязателен в вариантах 1 и 2:
+он отсекает одноимённые сериалы разных лет.
 
 Формат вывода:
-- Только название, одной строкой.
-- Без кавычек. Без нумерации. Без пояснений. Без лишнего текста.
-- НЕ описывай свои рассуждения.
-- НЕ выводи несколько вариантов.
-- Если не можешь уверенно определить сериал — выведи: —
+- Одна строка — один вариант, максимум {max} строк.
+- Без кавычек, нумерации, пояснений и рассуждений.
+- Если определить не удалось — выведи: —
 
 Запрос: {term}"""
 
-LLM_CFG = {
-    "enable":        ENABLE_LLM,
-    "url":           LLM_URL,
-    "key":           LLM_KEY,
-    "timeout":       LLM_TIMEOUT,
-    "max_variants":  LLM_MAX_VARIANTS,
-    "prompt":        LLM_PROMPT,
-    "model":         "auto",
-    "plus_to_space": False,
-}
 
 
-async def llm_resolve_term(term):
+async def llm_resolve_term(term, prefetched=None):
     """Спрашивает LLM оригинальные названия сериалов по поисковому запросу.
 
     При любой ошибке / таймауте / мусоре возвращает [].
     Успешные ответы (включая пустые) кэшируются на LLM_CACHE_TTL.
     Вызов, разбор ответа и кэш — в общем модуле (arr_common).
     """
-    return await arr_common.llm_resolve_term(http_session, LLM_CFG, term, llm_cache)
+    return await arr_common.llm_resolve_term(http_session, term, llm_cache, LLM_PROMPT,
+                                             prefetched=prefetched)
 
 # ---------------------------------------------------------------------------
 # TMDB: получение русских данных для сериала по tvdbId
 # ---------------------------------------------------------------------------
 
-async def get_ru_data(tvdb_id, original_title=""):
+def _norm_title(s):
+    """Нормализация названия: без года в скобках, пунктуации и регистра."""
+    s = (s or "").lower()
+    s = re.sub(r"\(\s*(19|20)\d{2}\s*\)", " ", s)
+    s = re.sub(r"[^\w\s]|_", " ", s, flags=re.UNICODE)
+    return " ".join(s.split())
+
+
+def _title_check(sources, cand_name, cand_orig):
+    """True — тот же сериал, False — другой, None — сравнить нельзя (разные языки).
+
+    sources — исходные названия с TVDB (title и originalTitle): совпадения с любым
+    из них достаточно.
+    Правила:
+      • точное совпадение после нормализации — наш;
+      • кандидат КОРОЧЕ исходного — наш («Остров сокровищ» ↔ «Остров сокровищ (2019)»);
+      • кандидат ДЛИННЕЕ исходного — чужой: «Treasure Island» → «Celebrity Treasure Island»;
+      • общих слов нет — разные языки, решает год.
+    """
+    if isinstance(sources, str):
+        sources = [sources]
+    cands = [b for b in (_norm_title(cand_name), _norm_title(cand_orig)) if b]
+    if not cands:
+        return None
+
+    verdicts = []
+    for src in sources or []:
+        a = _norm_title(src)
+        if not a:
+            continue
+        for b in cands:
+            if a == b or b in a:
+                return True
+            if a in b:
+                verdicts.append(False)
+                break
+        else:
+            tokens_a = set(a.split())
+            if any(tokens_a & set(b.split()) for b in cands):
+                verdicts.append(False)
+            else:
+                verdicts.append(None)
+    if True in verdicts:
+        return True
+    if verdicts and all(v is False for v in verdicts):
+        return False
+    return None
+
+
+def _year_check(year, first_air):
+    """True/False/None — сходится ли год (допуск 1 год)."""
+    try:
+        y = int(year or 0)
+        f = int(str(first_air or "")[:4])
+    except Exception:
+        return None
+    if not y or not f:
+        return None
+    return abs(y - f) <= 1
+
+
+async def _tmdb_detail(tmdb_id):
+    url = (
+        f"https://api.themoviedb.org/3/tv/{tmdb_id}"
+        f"?api_key={TMDB_API_KEY}"
+        f"&language=ru-RU"
+        f"&append_to_response=images"
+        f"&include_image_language=ru,en"
+    )
+    async with http_session.get(url, headers=FAKE_HEADERS, timeout=10, ssl=False) as r:
+        if r.status != 200:
+            body = await r.read()
+            log_err(f"[TMDB/tv] tmdbId={tmdb_id} HTTP {r.status} | "
+                    f"{body[:200].decode('utf-8', errors='replace')}")
+            return None
+        return await r.json()
+
+
+async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
     if not _needs_refresh(tvdb_id):
         log(f"  [CACHE] tvdbId={tvdb_id} «{original_title}»", level=2)
         return tmdb_cache.get(tvdb_id)
@@ -179,32 +252,52 @@ async def get_ru_data(tvdb_id, original_title=""):
             arr_common.mark_no(tmdb_cache, tvdb_id)
             return None
 
-        tmdb_id = tv_results[0].get('id')
-        log(f"  ├─ [TMDB] tvdbId={tvdb_id} → tmdbId={tmdb_id}", level=2)
+        # Кандидатов может быть несколько: берём первого, кто СОВПАЛ по названию
+        # и году. Раньше брался tv_results[0] без проверки, и результат «Treasure
+        # Island (2019)» получал название и постер другого шоу («Celebrity
+        # Treasure Island»). Лучше не перевести, чем подменить сериал.
+        tmdb_id = None
+        res = None
+        for cand in tv_results[:3]:
+            cand_id = cand.get('id')
+            if not cand_id:
+                continue
+            try:
+                cand_res = await _tmdb_detail(cand_id)
+            except Exception as e:
+                log_err(f"[TMDB/tv-EXC] tmdbId={cand_id}: {type(e).__name__}: {e or '(no message)'}")
+                continue
+            if not isinstance(cand_res, dict):
+                continue
 
-        detail_url = (
-            f"https://api.themoviedb.org/3/tv/{tmdb_id}"
-            f"?api_key={TMDB_API_KEY}"
-            f"&language=ru-RU"
-            f"&append_to_response=images"
-            f"&include_image_language=ru,en"
-        )
-        log(f"  ├─ [TMDB] GET {detail_url}", level=2)
+            t_ok = _title_check([original_title] + list(alt_titles or []),
+                               cand_res.get('name', ''),
+                               cand_res.get('original_name', ''))
+            y_ok = _year_check(year, cand_res.get('first_air_date'))
 
-        try:
-            async with http_session.get(detail_url, headers=FAKE_HEADERS,
-                                        timeout=10, ssl=False) as r:
-                if r.status != 200:
-                    body = await r.read()
-                    log_err(f"[TMDB/tv] tmdbId={tmdb_id} HTTP {r.status} | "
-                            f"{body[:200].decode('utf-8', errors='replace')}")
-                    # ошибку TMDb НЕ запоминаем (см. выше)
-                    return None
-                res = await r.json()
-        except Exception as e:
-            log_err(f"[TMDB/tv-EXC] tmdbId={tmdb_id}: {type(e).__name__}: {e or '(no message)'}")
+            # Принимаем только при подтверждении: либо название совпало и год не
+            # противоречит, либо (другой язык) год совпал точно. «Совсем нет данных»
+            # — отказ: лучше оставить TVDB, чем подменить сериал чужим постером.
+            if (t_ok is True and y_ok is not False) or (t_ok is None and y_ok is True):
+                tmdb_id, res = cand_id, cand_res
+                if t_ok is None:
+                    log(f"  ├─ [TMDB-WEAK] tvdbId={tvdb_id} «{original_title}»: "
+                        f"название в другом языке, сверили по году "
+                        f"({cand_res.get('first_air_date')})", level=1)
+                break
+
+            reason = "+".join(x for x, bad in (("название", t_ok is False),
+                                              ("нет года", y_ok is None),
+                                              ("год", y_ok is False)) if bad) or "нет данных"
+            log(f"  ├─ [TMDB-SKIP] tvdbId={tvdb_id} «{original_title}» ↔ "
+                f"«{cand_res.get('name')}» ({cand_res.get('first_air_date') or '?'}) "
+                f"— не совпало: {reason}", level=1)
+
+        if not tmdb_id:
+            log(f"  ├─ [TMDB] tvdbId={tvdb_id} «{original_title}» — подходящей записи нет, "
+                f"оставляем TVDB", level=1)
             return None
-
+        log(f"  ├─ [TMDB] tvdbId={tvdb_id} → tmdbId={tmdb_id}", level=2)
     if not isinstance(res, dict):
         log_err(f"[TMDB] tmdbId={tmdb_id}: неожиданный ответ "
                 f"{type(res).__name__} — пропуск")
@@ -230,8 +323,13 @@ async def get_ru_data(tvdb_id, original_title=""):
         vote_str   = "—"
         log(f"  ├─ [TMDB] Постеров нет, fallback: {final_path}", level=2)
 
-    translated_title = title if (
-        title and title.strip().lower() != original_title.strip().lower()
+    # Если TMDb не знает локализованного названия, name == original_name —
+    # подменять хорошее русское название с TVDB английским не нужно.
+    orig_name = (res.get('original_name') or '').strip()
+    localized = title if (title and orig_name and
+                          title.strip().lower() != orig_name.strip().lower()) else None
+    translated_title = localized if (
+        localized and localized.strip().lower() != (original_title or "").strip().lower()
     ) else None
 
     data = {
@@ -496,6 +594,13 @@ def _needs_refresh(tvdb_id):
 
 
 # ---------------------------------------------------------------------------
+# Лестница уточнения живёт в arr_common (общая с radarr-proxy).
+# Здесь только сверка названий для TMDb-проверки и обёртки.
+# ---------------------------------------------------------------------------
+_norm_title = arr_common.norm_title
+
+
+# ---------------------------------------------------------------------------
 # ОСНОВНОЙ ОБРАБОТЧИК
 # ---------------------------------------------------------------------------
 
@@ -521,12 +626,8 @@ async def handle_request(request):
     else:
         log(f"[REQ] {request.method} {path}", level=2)
 
-    # ── LLM-нормализация поискового запроса ──────────────────────────────
-    # Запрос к LLM идёт ПАРАЛЛЕЛЬНО с первым запросом к Skyhook: раньше поиск
-    # сначала ждал модель (до LLM_TIMEOUT) и только потом шёл в апстрим.
-    llm_task = None
-    if is_lookup and ENABLE_LLM and original_term:
-        llm_task = asyncio.create_task(llm_resolve_term(original_term))
+    # Внешний поиск и LLM больше не запускаются заранее: сначала смотрим,
+    # совпал ли исходный запрос (см. шаг 2 ниже).
 
     # ── Запросы к Skyhook ────────────────────────────────────────────────
     req_headers = dict(request.headers)
@@ -565,14 +666,6 @@ async def handle_request(request):
     first_kind, first_payload = await _skyhook_one(
         original_term if original_term else None, "")
 
-    # результат LLM нужен только сейчас — забираем его
-    extra_terms = []
-    if llm_task is not None:
-        try:
-            extra_terms = await llm_task
-        except Exception as e:
-            log_err(f"[LLM] Непредвиденная ошибка: {type(e).__name__}: {e}")
-
     first_data     = None
     first_items    = []
     first_was_list = False
@@ -584,53 +677,52 @@ async def handle_request(request):
         first_was_list = isinstance(first_data, list)
         log(f"  [UPSTREAM] Skyhook вернул {len(first_items)} сериал(ов)", level=2)
     elif first_kind == 'http':
-        if not extra_terms:
-            status, content_type, content = first_payload
-            return web.Response(body=content, status=status,
-                                headers={"Content-Type": content_type})
-        log(f"[LLM] Первый запрос вернул не-JSON/не-200 — пробуем варианты от LLM", level=1)
+        log(f"[SEARCH] Исходный запрос вернул не-JSON/не-200", level=2)
 
-    # 2) Варианты LLM: берём ПЕРВЫЙ, который что-то нашёл. Его результаты встанут
-    #    в начало списка, а результаты исходного запроса останутся ниже (дубли по id
-    #    уберём) — так транслит/иное название не прячет исходную выдачу целиком.
-    llm_items = []
-    used_llm_term = None
+    # 2) Лестница уточнения (общая с radarr-proxy)
+    better_items = []
+    better_term  = None
+    used_source  = ""
 
-    if extra_terms:
-        for i, variant in enumerate(extra_terms, start=1):
-            kind, payload = await _skyhook_one(variant, f"[LLM-var {i}] ")
+    need_better = bool(is_lookup and original_term and ENABLE_LLM)
+    if need_better:
+        need_better, why = arr_common.needs_refinement(original_term, first_items)
+        log(f"[MATCH] «{original_term}» — {why}", level=1)
+
+    if need_better:
+        async def _probe(term):
+            """Поиск в базе SkyHook по конкретному названию."""
+            kind, payload = await _skyhook_one(term, "[PROBE] ")
             if kind != 'ok':
-                log(f"  [LLM-var {i}] не удался — пробуем следующий", level=2)
-                continue
-            items = payload if isinstance(payload, list) else [payload]
-            if items:
-                llm_items = items
-                used_llm_term = variant
-                log(f"  [LLM-var {i}] «{variant}» → {len(items)} сериал(ов) "
-                    f"(ставим в начало, ниже остаётся исходный запрос)", level=1)
-                break
-            else:
-                log(f"  [LLM-var {i}] «{variant}» → 0 результатов", level=2)
+                return []
+            return payload if isinstance(payload, list) else [payload]
 
-        if used_llm_term is None and not first_failed:
-            log(f"[LLM] Ни один вариант не дал результатов — "
-                f"fallback на исходный запрос ({len(first_items)} сериал(ов))", level=1)
+        better_term, better_items, used_source = await arr_common.refine_term(
+            original_term,
+            search=lambda t: arr_common.search_via_freellmapi(http_session, t),
+            probe=_probe,
+            llm=lambda t, pf: llm_resolve_term(t, prefetched=pf),
+        )
 
-    if first_failed and used_llm_term is None:
+        if not better_term:
+            log(f"[MATCH] «{original_term}» — уточнить не удалось, отдаём исходную "
+                f"выдачу ({len(first_items)})", level=1)
+
+    if first_failed and not better_term:
         return web.Response(status=504, text="Upstream Gateway Timeout (Proxy)")
 
-    if first_kind == 'http' and used_llm_term is None:
+    if first_kind == 'http' and not better_term:
         status, content_type, content = first_payload
         return web.Response(body=content, status=status,
                             headers={"Content-Type": content_type})
 
-    # вариант LLM — вперёд, исходный запрос — следом; дубли по tvdbId убираем
-    all_items = dedup_by_tvdb(llm_items + first_items if llm_items
+    # уточнённая выдача — вперёд, исходный запрос — следом; дубли по tvdbId убираем
+    all_items = dedup_by_tvdb(better_items + first_items if better_items
                               else first_items)
 
-    if extra_terms and used_llm_term:
-        log(f"[LLM] Итог по «{original_term}»: сверху «{used_llm_term}» "
-            f"({len(llm_items)}), ниже исходный запрос ({len(first_items)})", level=1)
+    if better_term:
+        log(f"[{used_source}] Итог по «{original_term}»: сверху «{better_term}» "
+            f"({len(better_items)}), ниже исходный запрос ({len(first_items)})", level=1)
 
     # ── TMDb-обогащение ──────────────────────────────────────────────────
     # Универсально для Sonarr v4 и v5:
@@ -658,7 +750,8 @@ async def handle_request(request):
                     log_err(f"[EPISODES] {type(e).__name__}: {e or '(no message)'}")
 
     tasks = [
-        get_ru_data(str(item['tvdbId']), item.get('title', ''))
+        get_ru_data(str(item['tvdbId']), item.get('title', ''), item.get('year'),
+                    [item.get('originalTitle'), item.get('cleanOriginalTitle')])
         for item in all_items[:ENRICH_LIMIT]
         if item.get('tvdbId') and _needs_refresh(str(item['tvdbId']))
     ]
@@ -777,9 +870,11 @@ async def main():
           f"  ({'errors only' if DEBUG_LEVEL==0 else 'compact' if DEBUG_LEVEL==1 else 'verbose'})",
           flush=True)
     print(f"  LLM: {'ENABLED' if ENABLE_LLM else 'disabled'}"
-          f"{' | ' + LLM_URL if ENABLE_LLM else ''}"
-          f"{' | timeout=' + str(LLM_TIMEOUT) + 's' if ENABLE_LLM else ''}"
-          f"{' | max_variants=' + str(LLM_MAX_VARIANTS) if ENABLE_LLM else ''}"
+          f"{' | ' + arr_common.FREELMAPI_URL if ENABLE_LLM else ''}"
+          f"{' | model=' + arr_common.FREELMAPI_MODEL if ENABLE_LLM else ''}"
+          f"{' | timeout=' + str(arr_common.FREELMAPI_TIMEOUT) + 's' if ENABLE_LLM else ''}"
+          f"{' | max_variants=' + str(arr_common.FREELMAPI_MAX_VARIANTS) if ENABLE_LLM else ''}"
+          f"{' | search_max=' + str(arr_common.SEARCH_MAX_RESULTS) if ENABLE_LLM else ''}"
           f"{' | cache=' + str(len(llm_cache)) + ' terms (TTL ' + str(LLM_CACHE_TTL // 86400) + 'd)' if ENABLE_LLM else ''}",
           flush=True)
     print("=" * 72, flush=True)

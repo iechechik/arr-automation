@@ -132,11 +132,15 @@ services:
       - TZ=Europe/Moscow
       - TMDB_API_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx   # бесплатный ключ: themoviedb.org -> Settings -> API
       - DEBUG_LEVEL=2              # 1 — кратко, 2 — подробно, 0 — тихо
-      - ENABLE_LLM=true            # спрашивать LLM оригинальные названия
-      - LLM_URL=http://freellmapi:3001/v1/chat/completions
-      - LLM_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-      - LLM_TIMEOUT=5.0
-      - LLM_MAX_VARIANTS=3
+      - ENABLE_LLM=true            # уточнять запрос через шлюз (чат + веб-поиск)
+      - FREELMAPI_URL=http://freellmapi:3001          # один адрес: /v1/chat/completions и /v1/search
+      - FREELMAPI_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      - FREELMAPI_MODEL=auto                          # auto — цепочка моделей из дашборда
+      - FREELMAPI_TIMEOUT=40.0                        # auto перебирает несколько моделей
+      - FREELMAPI_MAX_VARIANTS=3                      # сколько названий просить у LLM
+      - SEARCH_MAX_RESULTS=5                          # сниппетов поиска в промпт
+      # - SEARCH_CACHE_TTL=604800                     # кэш поиска, сек (7 дней)
+      # - SEARCH_CACHE_NEG_TTL=900                    # кэш «поиск ничего не дал», сек
     networks:
       - dockernet
 
@@ -158,10 +162,12 @@ services:
       - TMDB_API_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx   # бесплатный ключ: themoviedb.org -> Settings -> API
       - DEBUG_LEVEL=2
       - ENABLE_LLM=true
-      - LLM_URL=http://freellmapi:3001/v1/chat/completions
-      - LLM_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-      - LLM_TIMEOUT=5.0
-      - LLM_MAX_VARIANTS=3
+      - FREELMAPI_URL=http://freellmapi:3001
+      - FREELMAPI_KEY=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+      - FREELMAPI_MODEL=auto
+      - FREELMAPI_TIMEOUT=40.0
+      - FREELMAPI_MAX_VARIANTS=3
+      - SEARCH_MAX_RESULTS=5
     networks:
       - dockernet
 

@@ -34,10 +34,6 @@ DEBUG_LEVEL = int(os.environ.get("DEBUG_LEVEL", "1"))
 
 # --- LLM ---
 ENABLE_LLM       = os.environ.get("ENABLE_LLM", "false").lower() == "true"
-LLM_URL          = os.environ.get("LLM_URL", "http://freellmapi:3001/v1/chat/completions")
-LLM_KEY          = os.environ.get("LLM_KEY", "")
-LLM_TIMEOUT      = float(os.environ.get("LLM_TIMEOUT", "5.0"))
-LLM_MAX_VARIANTS = int(os.environ.get("LLM_MAX_VARIANTS", "3"))
 
 MAX_CONCURRENT = 20
 TMDb_DELAY     = 0.1
@@ -57,6 +53,12 @@ radarr_cache = arr_common.JsonCache(CACHE_FILE, kind="TMDb-кэш фильмов
 LLM_CACHE_FILE = "/app/llm_cache.json"
 LLM_CACHE_TTL  = 30 * 24 * 3600
 llm_cache = arr_common.JsonCache(LLM_CACHE_FILE, kind="LLM-кэш", ttl=LLM_CACHE_TTL)
+
+# Кэш результатов веб-поиска (общий механизм с sonarr-proxy).
+SEARCH_CACHE_FILE = "/app/search_cache.json"
+search_cache = arr_common.JsonCache(SEARCH_CACHE_FILE, kind="Кэш поиска",
+                                    ttl=arr_common.SEARCH_POS_TTL)
+arr_common.set_search_cache(search_cache)
 
 
 # ---------------------------------------------------------------------------
@@ -108,26 +110,17 @@ LLM_PROMPT = """Ты — определитель названий фильмо�
 Запрос: {term}"""
 
 
-LLM_CFG = {
-    "enable":        ENABLE_LLM,
-    "url":           LLM_URL,
-    "key":           LLM_KEY,
-    "timeout":       LLM_TIMEOUT,
-    "max_variants":  LLM_MAX_VARIANTS,
-    "prompt":        LLM_PROMPT,
-    "model":         "auto",
-    "plus_to_space": True,   # Radarr кодирует пробелы в запросе как "+"
-}
 
 
-async def llm_resolve_term(term):
+async def llm_resolve_term(term, prefetched=None):
     """Спрашивает LLM оригинальные названия фильмов по поисковому запросу.
 
     При любой ошибке / таймауте / мусоре возвращает [].
     Успешные ответы (включая пустые) кэшируются на LLM_CACHE_TTL.
     Вызов, разбор ответа и кэш — в общем модуле (arr_common).
     """
-    return await arr_common.llm_resolve_term(http_session, LLM_CFG, term, llm_cache)
+    return await arr_common.llm_resolve_term(http_session, term, llm_cache, LLM_PROMPT,
+                                             prefetched=prefetched)
 
 
 # ---------------------------------------------------------------------------
@@ -265,16 +258,11 @@ async def handle_request(request):
         and request.path.startswith("/v1/search")
         and request.method == "GET"
     )
-    original_term = request.query.get('q', '') if is_radarr_search else ''
+    original_term = (request.query.get('q', '') or '').replace('+', ' ') if is_radarr_search else ''
 
     log_sep(level=2)
     if is_radarr_search and original_term:
         log(f"\n[SEARCH] «{original_term}»", level=1)
-
-    # Запрос к LLM идёт ПАРАЛЛЕЛЬНО с первым запросом к Radarr
-    llm_task = None
-    if is_radarr_search and ENABLE_LLM and original_term:
-        llm_task = asyncio.create_task(llm_resolve_term(original_term))
 
     qs = dict(request.query)
     if any(x in request.path for x in ["/search", "/movie"]):
@@ -321,14 +309,6 @@ async def handle_request(request):
     first_kind, first_payload = await _radarr_one(
         original_term if original_term else None, "")
 
-    # результат LLM нужен только сейчас — забираем его
-    extra_terms = []
-    if llm_task is not None:
-        try:
-            extra_terms = await llm_task
-        except Exception as e:
-            log_err(f"[LLM] Непредвиденная ошибка: {type(e).__name__}: {e}")
-
     first_data = None
     first_items = []
     first_was_list = False
@@ -339,57 +319,52 @@ async def handle_request(request):
         first_items = first_data if isinstance(first_data, list) else [first_data]
         first_was_list = isinstance(first_data, list)
     elif first_kind == 'http':
-        # не-JSON или не-200 — если есть LLM-варианты, попробуем их, иначе отдаём как есть
-        if not extra_terms:
-            status, content_type, content = first_payload
-            return web.Response(body=content, status=status,
-                                headers={"Content-Type": content_type})
-        log(f"[LLM] Первый запрос вернул не-JSON/не-200 — "
-            f"пробуем варианты от LLM", level=1)
+        log(f"[SEARCH] Исходный запрос вернул не-JSON/не-200", level=2)
 
-    # 2) Варианты LLM: берём ПЕРВЫЙ, который что-то нашёл. Его результаты встанут
-    #    в начало списка, а результаты исходного запроса останутся ниже (дубли по
-    #    tmdbId уберём) — так транслит/иное название не прячет исходную выдачу.
-    llm_items = []
-    used_llm_term = None
+    # 2) Лестница уточнения (общая с sonarr-proxy)
+    better_items = []
+    better_term  = None
+    used_source  = ""
 
-    if extra_terms:
-        for i, variant in enumerate(extra_terms, start=1):
-            kind, payload = await _radarr_one(variant, f"[LLM-var {i}] ")
+    need_better = bool(is_radarr_search and original_term and ENABLE_LLM)
+    if need_better:
+        need_better, why = arr_common.needs_refinement(original_term, first_items)
+        log(f"[MATCH] «{original_term}» — {why}", level=1)
+
+    if need_better:
+        async def _probe(term):
+            """Поиск в базе Radarr по конкретному названию."""
+            kind, payload = await _radarr_one(term, "[PROBE] ")
             if kind != 'ok':
-                log(f"  [LLM-var {i}] не удался — пробуем следующий", level=2)
-                continue
-            items = payload if isinstance(payload, list) else [payload]
-            if items:
-                llm_items = items
-                used_llm_term = variant
-                log(f"  [LLM-var {i}] «{variant}» → {len(items)} фильм(ов) "
-                    f"(ставим в начало, ниже остаётся исходный запрос)", level=1)
-                break
-            else:
-                log(f"  [LLM-var {i}] «{variant}» → 0 результатов", level=2)
+                return []
+            return payload if isinstance(payload, list) else [payload]
 
-        if used_llm_term is None and not first_failed:
-            log(f"[LLM] Ни один вариант не дал результатов — "
-                f"fallback на исходный запрос ({len(first_items)} фильм(ов))", level=1)
+        better_term, better_items, used_source = await arr_common.refine_term(
+            original_term,
+            search=lambda t: arr_common.search_via_freellmapi(http_session, t),
+            probe=_probe,
+            llm=lambda t, pf: llm_resolve_term(t, prefetched=pf),
+        )
+        if not better_term:
+            log(f"[MATCH] «{original_term}» — уточнить не удалось, отдаём исходную "
+                f"выдачу ({len(first_items)})", level=1)
 
-    # Если первый запрос упал и ни один LLM-вариант не дал результата — отдаём 504
-    if first_failed and used_llm_term is None:
+    # Если первый запрос упал и уточнить не удалось — отдаём 504
+    if first_failed and not better_term:
         return web.Response(status=504, text="Upstream Gateway Timeout (Proxy)")
 
-    # Если первый запрос вернул не-JSON и LLM-варианты не помогли — отдаём как было
-    if first_kind == 'http' and used_llm_term is None:
+    # Если первый запрос вернул не-JSON и уточнение не помогло — отдаём как было
+    if first_kind == 'http' and not better_term:
         status, content_type, content = first_payload
         return web.Response(body=content, status=status,
                             headers={"Content-Type": content_type})
 
-    if extra_terms and used_llm_term:
-        log(f"[LLM] Итог по «{original_term}»: сверху «{used_llm_term}» "
-            f"({len(llm_items)}), ниже исходный запрос ({len(first_items)})", level=1)
+    if better_term:
+        log(f"[{used_source}] Итог по «{original_term}»: сверху «{better_term}» "
+            f"({len(better_items)}), ниже исходный запрос ({len(first_items)})", level=1)
 
-    # вариант LLM — вперёд, исходный запрос — следом; дубли по tmdbId убираем
     merged, seen_ids = [], set()
-    for it in (llm_items + first_items if llm_items else first_items):
+    for it in (better_items + first_items if better_items else first_items):
         tid = (it.get('tmdbId') or it.get('TmdbId')) if isinstance(it, dict) else None
         if tid:
             if tid in seen_ids:
@@ -500,9 +475,11 @@ async def main():
           f"  ({'errors only' if DEBUG_LEVEL==0 else 'compact' if DEBUG_LEVEL==1 else 'verbose'})",
           flush=True)
     print(f"  LLM: {'ENABLED' if ENABLE_LLM else 'disabled'}"
-          f"{' | ' + LLM_URL if ENABLE_LLM else ''}"
-          f"{' | timeout=' + str(LLM_TIMEOUT) + 's' if ENABLE_LLM else ''}"
-          f"{' | max_variants=' + str(LLM_MAX_VARIANTS) if ENABLE_LLM else ''}"
+          f"{' | ' + arr_common.FREELMAPI_URL if ENABLE_LLM else ''}"
+          f"{' | model=' + arr_common.FREELMAPI_MODEL if ENABLE_LLM else ''}"
+          f"{' | timeout=' + str(arr_common.FREELMAPI_TIMEOUT) + 's' if ENABLE_LLM else ''}"
+          f"{' | max_variants=' + str(arr_common.FREELMAPI_MAX_VARIANTS) if ENABLE_LLM else ''}"
+          f"{' | search_max=' + str(arr_common.SEARCH_MAX_RESULTS) if ENABLE_LLM else ''}"
           f"{' | cache=' + str(len(llm_cache)) + ' terms (TTL ' + str(LLM_CACHE_TTL // 86400) + 'd)' if ENABLE_LLM else ''}",
           flush=True)
     print("=" * 72, flush=True)
