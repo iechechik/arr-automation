@@ -139,6 +139,14 @@ async def llm_resolve_term(term, prefetched=None):
 # TMDB: получение русских данных для сериала по tvdbId
 # ---------------------------------------------------------------------------
 
+_CYRILLIC_RE = re.compile(r"[а-яё]", re.I)
+
+
+def _probe_language(term):
+    """Язык поиска SkyHook по письменности термина: кириллица -> rus, иначе eng."""
+    return "rus" if _CYRILLIC_RE.search(term or "") else "eng"
+
+
 def _norm_title(s):
     """Нормализация названия: без года в скобках, пунктуации и регистра."""
     s = (s or "").lower()
@@ -364,6 +372,23 @@ async def get_ru_data(tvdb_id, original_title="", year=None, alt_titles=None):
 # ---------------------------------------------------------------------------
 # SKYHOOK: запрос
 # ---------------------------------------------------------------------------
+
+# Sonarr шлёт /series/lookup на КАЖДУЮ введённую букву, и каждая такая просьба
+# запускает поиск + probe + LLM. Держим последний термин: если пока мы думаем
+# пришёл более длинный термин, начинающийся с нашего, — наш уже устарел.
+_typing = {"term": "", "ts": 0.0}
+
+
+async def _superseded(term, delay=0.35):
+    """True, если за время паузы набор ушёл дальше нашего термина."""
+    _typing["term"] = term
+    _typing["ts"] = time.time()
+    if len(term or "") > 25:          # длинная строка — это уже не набор
+        return False
+    await asyncio.sleep(delay)
+    latest = _typing["term"]
+    return latest != term and latest.startswith(term or "")
+
 
 async def fetch_skyhook(method, url, headers, body):
     """
@@ -670,6 +695,10 @@ async def handle_request(request):
             from urllib.parse import urlencode
             qs = dict(request.query)
             qs['term'] = t
+            # V3-эндпоинт Sonarr всегда зовёт SkyHook по-английски
+            # (language ?? Language.English.Id), поэтому русское название надо
+            # искать в rus-индексе независимо от того, что пришло в запросе.
+            qs['language'] = _probe_language(t)
             url = f"{TARGET_URL}{request.path}?{urlencode(qs)}"
 
         log(f"  GET {label}{url}", level=2)
@@ -713,6 +742,11 @@ async def handle_request(request):
     if need_better:
         need_better, why = arr_common.needs_refinement(original_term, first_items)
         log(f"[MATCH] «{original_term}» — {why}", level=1)
+
+    if need_better and await _superseded(original_term):
+        log(f"[MATCH] «{original_term}» — ввод ушёл дальше, уточнение пропускаем",
+            level=1)
+        need_better = False
 
     if need_better:
         async def _probe(term):

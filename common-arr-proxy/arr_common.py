@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import re
+import time
 from datetime import datetime
 
 from aiohttp import web
@@ -488,7 +489,9 @@ _JUNK_IN_TITLE = re.compile(
     r"\b(смотреть|онлайн|все\s+серии|сериал|фильм|hd|1080p|720p|трейлер)\b", re.I)
 _ARTICLE_LIKE = re.compile(
     r"(список|подборк|топ[\s-]?\d|рейтинг|отзыв|реценз|обзор|лучшие|лучших|"
-    r"каталог|гид|новинк|что\s+посмотреть|как\s+смотреть|гид\s+по)", re.I)
+    r"каталог|гид|новинк|что\s+посмотреть|как\s+смотреть|гид\s+по|"
+    r"^\s*(сериал|фильм)s?\b|\b(сериал|фильм)(ы|ов)?\s+про\b|"
+    r"\b\d+\s+(сериал|фильм)\w*\b)", re.I)
 _JUNK_SOURCES = {"instagram", "twitter", "facebook", "youtube", "reddit", "tiktok",
                  "telegram", "vk", "pinterest", "dzen", "rutube", "kinopoisk",
                  "wikipedia", "википедия"}
@@ -536,21 +539,42 @@ _ITEM_ALT_KEYS = ("alternateTitles", "AlternativeTitles",
                   "translations", "Translations")
 
 
+def _item_texts(it):
+    """Все названия элемента (camelCase и PascalCase, с учётом alternateTitles)."""
+    parts = [str(it.get(k) or "") for k in _ITEM_TITLE_KEYS]
+    for key in _ITEM_ALT_KEYS:
+        for alt in (it.get(key) or []):
+            if isinstance(alt, dict):
+                parts.append(str(alt.get("title") or alt.get("Title") or ""))
+            elif isinstance(alt, str):
+                parts.append(alt)
+    return " ".join(parts)
+
+
 def matches_any(query, items, limit=8):
     """Есть ли среди первых элементов выдачи хоть один «свой»."""
     for it in (items or [])[:limit]:
-        if not isinstance(it, dict):
-            continue
-        parts = [str(it.get(k) or "") for k in _ITEM_TITLE_KEYS]
-        for key in _ITEM_ALT_KEYS:
-            for alt in (it.get(key) or []):
-                if isinstance(alt, dict):
-                    parts.append(str(alt.get("title") or alt.get("Title") or ""))
-                elif isinstance(alt, str):
-                    parts.append(alt)
-        if title_matches(query, " ".join(parts)):
+        if isinstance(it, dict) and title_matches(query, _item_texts(it)):
             return True
     return False
+
+
+def filter_matching(query, items, limit=8):
+    """Только те элементы, чьё НАЗВАНИЕ совпало с запросом.
+
+    Нужен, чтобы после удачного probe в топ уходил совпавший сериал, а не вся
+    выдача запроса. Иначе запрос «Фостеры , 2013-2018 2013» поднимал наверх
+    двадцать случайных сериалов 2013 года.
+    """
+    out = []
+    for it in (items or []):
+        if not isinstance(it, dict):
+            continue
+        if title_matches(query, _item_texts(it)):
+            out.append(it)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def looks_descriptive(term):
@@ -564,11 +588,25 @@ def looks_descriptive(term):
     return False
 
 
+_YEAR_RANGE_RE = re.compile(r"\b(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}\b")
+_YEAR_TAIL_RE = re.compile(r"[\s,;]*\b(?:19|20)\d{2}\s*$")
+_ENCYCLOPEDIA_RE = re.compile(r"\b(?:байду\s+)?энциклопед\w*\b.*$|\bвикипеди\w*\b.*$", re.I)
+
+
 def clean_candidate_title(text):
     """Из заголовка страницы делает название: без «— Википедия», скобок и мусора."""
     t = str(text or "")
     t = re.split(r"\s[—–|]\s|\s-\s", t, maxsplit=1)[0]
     t = re.sub(r"\([^)]*\)", " ", t)
+    # Годы и суффиксы источника — не часть названия: «Фостеры , 2013-2018 2013»
+    # в SkyHook превращалось в запрос по токену «2013» и давало случайные сериалы.
+    t = t.replace("_", " ")          # «телесериал_Байду» -> отдельные слова
+    t = _ENCYCLOPEDIA_RE.sub(" ", t)
+    t = _YEAR_RANGE_RE.sub(" ", t)
+    # «Кремниевая долина 2014 🎭Жанр …» — после года в заголовке сайта идёт мусор
+    t = re.sub(r"\s+\b(?:19|20)\d{2}\s*[^\w\s].*$", " ", t)
+    t = re.sub(r"\s*[,;]\s*", " ", t)
+    t = _YEAR_TAIL_RE.sub(" ", t)
     t = _JUNK_IN_TITLE.sub(" ", t)
     t = re.sub(r"[«»\"']", "", t)
     return " ".join(t.split()).strip(" -–—|,.")
@@ -596,11 +634,6 @@ def build_candidates(term, results, limit=4):
     for r in (results or []):
         title = r.get("title") or ""
         content = (r.get("content") or "")[:800]
-        y = year
-        if not y:
-            ym = _YEAR_IN_TEXT.search(title) or _YEAR_IN_TEXT.search(content)
-            if ym:
-                y = ym.group(0)
 
         ru = clean_candidate_title(title)
         om = _ORIG_TITLE_RE.search(title) or _ORIG_TITLE_RE.search(content)
@@ -613,9 +646,12 @@ def build_candidates(term, results, limit=4):
                 continue
             if len(_cmp_tokens(base)) > 5:      # длинная фраза — не название
                 continue
-            if y:
-                push(f"{base} {y}")
+            # Сначала название БЕЗ года: в SkyHook отдельный год — это выборка
+            # «вышедшие в 2019», а не уточнение. Год добавляем вторым вариантом
+            # и только если его ввёл сам пользователь (из сниппета он врёт).
             push(base)
+            if year and year not in base:
+                push(f"{base} {year}")
         if len(out) >= limit:
             break
 
@@ -643,6 +679,9 @@ def needs_refinement(term, items):
 async def _probe_terms(terms, probe, label):
     """Первый термин, который дал ХОТЬ ОДИН совпадающий элемент."""
     for i, t in enumerate(terms or [], start=1):
+        if not _cmp_tokens(t):
+            log(f"  {label} {i}] «{t}» — нет значимых слов, пропуск", level=2)
+            continue
         try:
             items = await probe(t)
         except Exception as e:
@@ -654,8 +693,9 @@ async def _probe_terms(terms, probe, label):
             log(f"  {label} {i}] «{t}» → 0 результатов", level=2)
             continue
         if matches_any(t, items):
-            log(f"  {label} {i}] «{t}» → совпало ({len(items)})", level=1)
-            return t, items
+            matched = filter_matching(t, items)
+            log(f"  {label} {i}] «{t}» → совпало ({len(matched)} из {len(items)})", level=1)
+            return t, (matched or items[:1])
         log(f"  {label} {i}] «{t}» → {len(items)} результат(ов), но ни один "
             f"не совпал по названию", level=1)
     return None, []
@@ -865,6 +905,24 @@ def is_meaningful_term(term):
     return True
 
 
+# Лимит шлюза (429) не лечится повтором: повтор — это второй сожжённый запрос
+# в пул, из-за которого серия запросов из UI добивает все маршруты до нуля.
+LLM_COOLDOWN = int(os.environ.get("LLM_COOLDOWN", "90"))
+_llm_cooldown = {}                    # нормализованный термин -> время отказа
+
+# Шлюз иногда оставляет один маршрут, который отвергает ЛЮБОЙ промпт по размеру
+# («all 1 attempt(s) rejected as over the model's context/size limit») — даже
+# 1 КБ. Тогда сокращать нечего: это поломка маршрута, а не наш длинный запрос.
+LLM_BROKEN_COOLDOWN = int(os.environ.get("LLM_BROKEN_COOLDOWN", "60"))
+_gateway_until = 0.0                  # до этого времени LLM не дёргаем вовсе
+SMALL_PROMPT = 2500                   # символов: меньше — сокращать нечего
+
+
+def _llm_cache_key(term):
+    """Ключ кэша и cooldown: «сериал про  лесбиянок» == «сериал про лесбиянок»."""
+    return " ".join((term or "").lower().split())
+
+
 async def llm_resolve_term(session, term, cache, prompt_template, prefetched=None):
     """Спрашивает LLM оригинальные названия по поисковому запросу.
 
@@ -872,6 +930,8 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
     Если поиск дал результаты — они добавляются в промпт как контекст.
     При любой ошибке/таймауте/мусоре возвращает [].
     """
+    global _gateway_until
+
     if not term:
         return []
 
@@ -879,7 +939,18 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
         log(f"[LLM] «{term}» — мусорный/короткий запрос, пропуск", level=2)
         return []
 
-    cached = cache.get(term)
+    if time.time() < _gateway_until:
+        log(f"[LLM] «{term}» — шлюз отвергает любой промпт, пробуем позже", level=2)
+        return []
+
+    key = _llm_cache_key(term)
+    cool_ts = _llm_cooldown.get(key)
+    if cool_ts and time.time() - cool_ts < LLM_COOLDOWN:
+        left = int(LLM_COOLDOWN - (time.time() - cool_ts))
+        log(f"[LLM] «{term}» — шлюз в лимите, пропуск ещё {left} с", level=2)
+        return []
+
+    cached = cache.get(key) or cache.get(term)
     if cached is not None:
         variants = cached.get("v", [])
         log(f"[LLM-CACHE] «{term}» → {variants} (из локального кэша)", level=1)
@@ -932,8 +1003,10 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
 
     routed_via = ""
 
+    last_body = {"text": ""}
+
     async def _post(p, what):
-        """POST в шлюз. Возвращает data или None (не-200 или исключение)."""
+        """POST в шлюз. Возвращает (status, data); при ошибке data=None."""
         nonlocal routed_via
         try:
             async with session.post(
@@ -943,26 +1016,63 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
                 routed_via = r.headers.get("X-Routed-Via", "") or routed_via
                 if r.status != 200:
                     body = await r.read()
-                    log_err(f"[LLM] {what}: HTTP {r.status} | "
-                            f"{body[:200].decode('utf-8', errors='replace')}")
-                    return None
-                return await r.json()
+                    last_body["text"] = body[:400].decode("utf-8", errors="replace")
+                    log_err(f"[LLM] {what}: HTTP {r.status} | {last_body['text'][:200]}")
+                    return r.status, None
+                return 200, await r.json()
         except Exception as e:
             log_err(f"[LLM] {what}: {type(e).__name__}: {e or '(no message)'}")
-            return None
+            return 0, None
+
+    def _is_too_large(status):
+        """Ответ, где шлюз сам говорит про размер контекста.
+
+        413 — очевидный случай; но шлюз умеет вернуть и 429/502, внутри которого
+        один из маршрутов отвалился именно по размеру («prompt too large for the
+        model»), а остальные — по лимиту. Тогда сокращение промпта открывает
+        как раз тот маршрут, что был жив.
+        """
+        if status == 413:
+            return True
+        txt = last_body["text"].lower()
+        if status not in (429, 502):
+            return False
+        return ("too_large" in txt or "too large" in txt
+                or ("context" in txt and "limit" in txt))
 
     retry_payload = dict(payload)
     retry_payload.pop("tools", None)
     retry_payload["temperature"] = 0.0
 
-    data = await _post(payload, "запрос с tools")
+    status, data = await _post(payload, "запрос с tools")
+    if data is None and _is_too_large(status) and len(prompt) < SMALL_PROMPT:
+        _gateway_until = time.time() + LLM_BROKEN_COOLDOWN
+        log_err(f"[LLM] «{term}» — маршрут шлюза отверг даже короткий промпт "
+                f"({len(prompt)} симв.): сокращать нечего, LLM на паузе "
+                f"{LLM_BROKEN_COOLDOWN} с")
+        return []
+    if data is None and _is_too_large(status):
+        # 413/context_too_large: провайдер прямо просит уменьшить промпт.
+        # Повторяем без сниппетов поиска и без tools — так запрос влезает.
+        short_prompt = prompt_template.format(term=term, max=FREELMAPI_MAX_VARIANTS)
+        short_payload = dict(retry_payload)
+        short_payload["messages"] = [{"role": "user", "content": short_prompt}]
+        log(f"[LLM] «{term}» — HTTP {status}: повтор с сокращённым промптом "
+            f"(без сниппетов, {len(short_prompt)} симв.)", level=1)
+        status, data = await _post(short_payload, "сокращённый промпт")
+    if data is None and status in (400, 422):
+        # Часть бесплатных роутеров отвечает 400 на само поле tools — вот тут
+        # повтор без tools действительно помогает. На 429 он только жжёт пул.
+        log(f"[LLM] «{term}» — HTTP {status} на tools, повтор без tools", level=1)
+        status, data = await _post(retry_payload, "повтор без tools")
     if data is None:
-        # Часть бесплатных роутеров отвечает 400 на само поле tools —
-        # раньше такой запрос терялся целиком, без единой попытки без tools.
-        log(f"[LLM] «{term}» — повтор без tools после ошибки шлюза", level=1)
-        data = await _post(retry_payload, "повтор без tools")
-        if data is None:
-            return []
+        if status == 429:
+            _llm_cooldown[key] = time.time()
+            log_err(f"[LLM] «{term}» — шлюз в лимите (429), "
+                    f"следующая попытка не раньше {LLM_COOLDOWN} с")
+        else:
+            log_err(f"[LLM] «{term}» — шлюз не ответил (статус {status}), пропуск")
+        return []
 
     # Наблюдаемость: куда реально ушёл запрос
     if "google" in routed_via.lower():
@@ -981,7 +1091,9 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
         routed = data.get("_routed_via") if isinstance(data, dict) else "?"
         log(f"[LLM] Пустой ответ модели {model} (routed={routed}) — повтор без tools",
             level=1)
-        data2 = await _post(retry_payload, "повтор без tools (пустой ответ)")
+        st2, data2 = await _post(retry_payload, "повтор без tools (пустой ответ)")
+        if data2 is None and st2 == 429:
+            _llm_cooldown[key] = time.time()
         if data2 is not None:
             raw = extract_llm_text(data2)
             if raw.strip() in ("{}", "[]", "null", '""', "{ }"):
@@ -1004,7 +1116,7 @@ async def llm_resolve_term(session, term, cache, prompt_template, prefetched=Non
     # Пустой ответ не кэшируем: бесплатная модель могла просто упереться в лимит.
     # Иначе один неудачный вызов «залипает» на TTL кэша (30 дней).
     if variants:
-        cache[term] = {"v": variants, "ts": int(datetime.now().timestamp())}
+        cache[key] = {"v": variants, "ts": int(datetime.now().timestamp())}
         cache.save()
 
     return variants

@@ -628,11 +628,20 @@ def drop_foreign_items(root, series, episodes, season):
 
 
 # --- Proxy handler ---
+
+_SECRET_QS = re.compile(r"((?:apikey|api_key|api-key|x-api-key)=)[^&\s]+", re.I)
+
+
+def _mask_qs(qs):
+    """Ключ в query-строке не должен попадать в лог."""
+    return _SECRET_QS.sub(r"\1***", str(qs or ""))
+
+
 async def handle_request(request: web.Request) -> web.Response:
     path_qs = request.path_qs
     target_url = f"{PROWLARR_URL}{path_qs}"
 
-    log(f"[REQ] {request.method} {path_qs}", level=0)
+    log(f"[REQ] {request.method} {_mask_qs(path_qs)}", level=0)
 
     headers = dict(request.headers)
     headers["X-Api-Key"] = PROWLARR_API_KEY
