@@ -24,6 +24,7 @@ LG-телевизоры, Jellyfin), но всё переносимо — пут�
 |---|---|---|
 | `arr-scripts/arr_events.sh` | хуки Sonarr: **On Grab** и **On Manual Interaction Required** | на Grab — переименовать загрузку и выставить приоритеты файлов (качать только нужные серии); на ручном импорте — импортировать без потери файлов |
 | `arr-scripts/sonarr_tracking_series.sh` | systemd-таймер, раз в 10 минут | допоиск вышедших пропущенных серий и обновление качества (второй проход по «порогу») |
+| `arr-scripts/radarr_tracking_movies.sh` | systemd-таймер, раз в 20 минут | допоиск пропущенных фильмов и апгрейд качества — у Radarr такой задачи нет вообще |
 | `arr-scripts/arr_scripts_install.sh` | хост, запускается руками | идемпотентная установка: скрипты в `/config/scripts`, юниты systemd, проверка прав |
 | `common-scripts/freellmapi_search_order.sh` | хост, запускается руками | порядок поисковых движков FreeLLMAPI (правится списком в самом файле) |
 | `jelly-arr-reaper/` | свой контейнер, вебхук от Jellyfin | удалил фильм/сериал в Jellyfin → он удалён из *arr и с диска |
@@ -76,6 +77,22 @@ LG-телевизоры, Jellyfin), но всё переносимо — пут�
 
 RSS эту задачу не закрывает: он идёт без `q`, прокси такие запросы не переписывает, и
 старый пак всё равно отваливается по cutoff.
+
+**То же для фильмов — `radarr_tracking_movies.sh`, но по другой причине.** У Radarr
+нет плановой задачи «искать пропущенные»: в списке задач по умолчанию
+(`NzbDrone.Core/Jobs/TaskManager.cs`) есть `RssSync`, `RefreshMovie`, `Housekeeping`
+и ещё девять, а `MissingMoviesSearch` там отсутствует. Значит автоматика видит фильм
+только если релиз попал в RSS-ленту **после** того, как фильм стал «доступным»; если
+WEB-DL утёк раньше даты релиза или позиция ушла из ленты — фильм не ищется никогда.
+
+Скрипт закрывает это своим таймером:
+
+- `GET /wanted/missing` → мониторимые фильмы без файла, **без фильтра по
+  `isAvailable`** (раздача может существовать раньше цифрового релиза) → `MoviesSearch`
+  по одному, захват определяется по `id` записи истории, лимит `MAX_GRABS`;
+- второй проход `GET /wanted/cutoff` → апгрейд качества, по одному фильму в сутки;
+- интервал 20 минут (не 10, как у сериалов): каждый поиск фильма — полный обход всех
+  индексаторов, а фильмов в списке единицы.
 
 ### 3. Ручной импорт залипшей загрузки
 
@@ -135,7 +152,16 @@ Jellyfin.
    Скрипт берёт исходники из **своего каталога** (`arr-scripts/`) и раскладывает их в
    `arr-scripts/` хоста — это тот же каталог, что `/config/scripts` внутри Sonarr и
    Radarr. Затем он создаёт `sonarr_tracking_series.service` + `.timer`, включает таймер и
-   проверяет, что тот активен. Запускать можно повторно сколько угодно — операция
+   проверяет, что тот активен.
+
+   Радарровские файлы установщик пока не ставит — их кладут руками (та же папка и
+   `/etc/systemd/system`):
+
+   ```bash
+   sudo install -m 755 arr-scripts/radarr_tracking_movies.sh /opt/docker-compose/arr-scripts/
+   sudo install -m 644 arr-scripts/radarr_tracking_movies.{service,timer} /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now radarr_tracking_movies.timer
+   ``` Запускать можно повторно сколько угодно — операция
    идемпотентная.
 
 4. Хуки в Sonarr (Settings → Connect → Custom Script), оба на `arr_events.sh`:
@@ -164,6 +190,10 @@ docker exec sonarr env DRY=1 /config/scripts/sonarr_tracking_series.sh
 # полный прогон вручную, не дожидаясь таймера
 docker exec sonarr /config/scripts/sonarr_tracking_series.sh
 
+# фильмы: сухой прогон и один конкретный фильм
+docker exec radarr env DRY=1 /config/scripts/radarr_tracking_movies.sh
+docker exec radarr env SEARCH_ONLY_ID=133 /config/scripts/radarr_tracking_movies.sh
+
 # порядок поисковых движков FreeLLMAPI (правится списком внутри файла)
 sudo -n /opt/docker-compose/common-scripts/freellmapi_search_order.sh
 ```
@@ -190,6 +220,19 @@ sudo -n /opt/docker-compose/common-scripts/freellmapi_search_order.sh
 | `CUTOFF_REPEAT_HOURS` | `24` | то же для апгрейдов |
 | `SEARCH_TIMEOUT` | `300` | сколько ждать завершения одной команды поиска |
 | `STATE_FILE` | `/config/scripts/state/tracking_state.tsv` | память о пустых поисках |
+
+`radarr_tracking_movies.sh` — те же имена переменных:
+
+| Переменная | По умолчанию | Что делает |
+|---|---|---|
+| `DRY=1` | `0` | только показать, что искали бы |
+| `MAX_GRABS` | `1` | сколько захватов допустимо за прогон |
+| `REPEAT_HOURS` | `6` | не искать тот же фильм раньше, если поиск был пустым |
+| `WITH_CUTOFF` | `1` | второй проход по качеству |
+| `CUTOFF_REPEAT_HOURS` | `24` | то же для апгрейдов |
+| `SEARCH_TIMEOUT` | `300` | сколько ждать завершения одной команды поиска |
+| `SEARCH_ONLY_ID` | — | прогнать поиск только по этому `movieId` |
+| `STATE_FILE` | `/config/scripts/state/radarr_movies.tsv` | память о пустых поисках |
 
 Прокси метаданных (`sonarr-proxy`, `radarr-proxy`):
 
@@ -331,6 +374,13 @@ RuTor, а кастом заставляет RuTor вообще отвечать 
   каталога, в котором сам находится, поэтому переносить его отдельно от
   `arr_events.sh` и `sonarr_tracking_series.sh` нельзя. Юниты systemd он ставит в
   `/etc/systemd/system` (нужен root).
+- **Radarr не ищет пропущенные фильмы сам.** Это не настройка, а конструкция: плановой
+  задачи `MissingMoviesSearch` в Radarr нет, только `RssSync` раз в час, который видит
+  свежие позиции ленты. Отсюда `radarr_tracking_movies.sh`.
+- **`prowlarr-proxy` переписывает заголовки только для `t=tvsearch`.** У фильмов в тех же
+  строках после названий идут год и качество (`… / The American Dream (2026) BDRip 1080p`),
+  и обрезка до «RU / ORIG» делала релиз неразбираемым: Radarr показывал
+  `quality: Unknown` и «Unable to parse release» на всех раздачах.
 - **Названия эпизодов `TBA`** в интерфейсе Sonarr — это неполный русский перевод в TVDB
   (Jellyfin берёт метаданные из TMDb, где перевод есть). Настройкой Sonarr не лечится.
 - Реапер ищет фильм в Radarr перебором полного списка библиотеки, а не через
