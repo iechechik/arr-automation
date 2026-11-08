@@ -1,0 +1,10 @@
+[Unit]
+Description=Radarr: допоиск пропущенных фильмов (radarr_tracking_movies)
+Documentation=file:/opt/docker-compose/arr-scripts/radarr_tracking_movies.sh
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker exec radarr /config/scripts/radarr_tracking_movies.sh
+TimeoutStartSec=1800

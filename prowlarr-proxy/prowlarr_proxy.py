@@ -733,10 +733,16 @@ async def handle_request(request: web.Request) -> web.Response:
         except Exception as e:
             log(f"[SEASON] error: {type(e).__name__}: {e}", level=0)
 
+    # Переписываем заголовки ТОЛЬКО для tvsearch. У фильмов в тех же строках
+    # после названий идут год и качество, а normalize_title обрезает всё после
+    # «RU / ORIG»: Radarr получал «Мечтать не вредно / Le rêve américain» без
+    # года и качества и отвечал «Unable to parse release».
+    is_tvsearch = "t=tvsearch" in path_qs
+
     mapping = {}
     size_divisors = {}  # {старый_title: divisor}
     for el, text in titles:
-        if CYR_RE.search(text):
+        if is_tvsearch and CYR_RE.search(text):
             try:
                 normalized = normalize_title(text)
             except Exception as e:

@@ -1,0 +1,12 @@
+[Unit]
+Description=Radarr: поиск пропущенных фильмов через 20 минут после предыдущего прогона
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=20min
+AccuracySec=30s
+RandomizedDelaySec=60s
+Unit=radarr_tracking_movies.service
+
+[Install]
+WantedBy=timers.target
