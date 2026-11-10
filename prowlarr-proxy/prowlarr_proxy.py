@@ -629,6 +629,35 @@ def drop_foreign_items(root, series, episodes, season):
 
 # --- Proxy handler ---
 
+_MOVIE_YEAR_TAIL = re.compile(r"\s+(?:19|20)\d{2}\s*$")
+
+
+def _strip_year_for_movie_search(path_qs: str) -> str:
+    """Убирает год из q в поиске фильмов.
+
+    Radarr ищет фильм как q="Название ГГГГ", а трекеры ищут подстроку: запрос
+    «Кремлёвский волшебник 2026» не находит ничего, а «Кремлёвский волшебник» —
+    восемь раздач (в заголовке год стоит после оригинального названия, и строка
+    с годом в конце просто не является подстрокой). Сериалы (tvsearch) не трогаем.
+    """
+    from urllib.parse import urlsplit, parse_qsl, urlencode
+
+    parts = urlsplit(path_qs)
+    qs = dict(parse_qsl(parts.query, keep_blank_values=True))
+    t = qs.get("t", "")
+    cats = [c.strip() for c in (qs.get("cat") or "").split(",") if c.strip()]
+    if t not in ("search", "movie"):
+        return path_qs
+    if t == "search" and "2000" not in cats:
+        return path_qs
+    q = qs.get("q") or ""
+    new_q = _MOVIE_YEAR_TAIL.sub("", q)
+    if not new_q or new_q == q:
+        return path_qs
+    qs["q"] = new_q
+    return parts.path + "?" + urlencode(qs)
+
+
 _SECRET_QS = re.compile(r"((?:apikey|api_key|api-key|x-api-key)=)[^&\s]+", re.I)
 
 
@@ -639,6 +668,12 @@ def _mask_qs(qs):
 
 async def handle_request(request: web.Request) -> web.Response:
     path_qs = request.path_qs
+
+    stripped = _strip_year_for_movie_search(path_qs)
+    if stripped != path_qs:
+        log(f"[MOVIE-Q] год убран из запроса: {_mask_qs(stripped)}", level=0)
+        path_qs = stripped
+
     target_url = f"{PROWLARR_URL}{path_qs}"
 
     log(f"[REQ] {request.method} {_mask_qs(path_qs)}", level=0)
