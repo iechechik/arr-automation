@@ -15,6 +15,11 @@ SONARR_URL = os.environ.get("SONARR_URL", "").rstrip("/")
 SONARR_API_KEY = os.environ.get("SONARR_API_KEY", "")
 DELETE_FILES = os.environ.get("DELETE_FILES", "true").lower() == "true"
 
+# Jellyfin: нужен, чтобы отличить удаление пользователем от чистки «висяков» при скане
+JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "").rstrip("/")
+JELLYFIN_API_KEY = os.environ.get("JELLYFIN_API_KEY", "")
+GUARD_SECONDS = float(os.environ.get("GUARD_SECONDS", "20"))
+
 _rescan_task = None
 
 
@@ -39,6 +44,40 @@ if not RADARR_URL or not RADARR_API_KEY:
     logger.warning("Radarr not configured — movie deletions will be skipped")
 if not SONARR_URL or not SONARR_API_KEY:
     logger.warning("Sonarr not configured — series deletions will be skipped")
+
+
+async def still_in_library(session, item_type, provider, value):
+    """Остался ли в Jellyfin живой элемент с тем же внешним id.
+
+    Зачем: Jellyfin шлёт ItemRemoved не только когда пользователь удалил фильм,
+    но и когда скан библиотеки вычищает «повисший» элемент от прежнего файла.
+    Во втором случае фильм в библиотеке остаётся, и удалять его из Radarr нельзя —
+    иначе вместе с записью уедет актуальный файл.
+
+    Возвращает элемент (dict), False (нет такого) или None (спросить не смогли).
+    """
+    if not JELLYFIN_URL or not JELLYFIN_API_KEY:
+        return None
+    params = {"Recursive": "true", "IncludeItemTypes": item_type,
+              "Fields": "ProviderIds,Path", "Limit": "2000"}
+    headers = {"Authorization": f'MediaBrowser Token="{JELLYFIN_API_KEY}"'}
+    try:
+        async with session.get(f"{JELLYFIN_URL}/Items", headers=headers, params=params) as r:
+            if r.status != 200:
+                logger.error("Jellyfin /Items -> HTTP %s", r.status)
+                return None
+            data = await r.json()
+    except Exception as exc:                                 # noqa: BLE001
+        logger.error("Jellyfin query failed: %s", exc)
+        return None
+
+    for it in data.get("Items", []):
+        ids = it.get("ProviderIds") or {}
+        if str(ids.get(provider)) == str(value):
+            logger.info("  в библиотеке остался элемент «%s» (id=%s, путь=%s)",
+                        it.get("Name"), it.get("Id"), it.get("Path"))
+            return it
+    return False
 
 
 async def find_radarr_movie(session, tmdb_id):
@@ -132,7 +171,20 @@ async def handle_webhook(request):
             logger.warning("Radarr not configured — skipping movie «%s»", item_name)
             return web.json_response({"status": "radarr_not_configured"})
 
+        if GUARD_SECONDS > 0 and JELLYFIN_URL and JELLYFIN_API_KEY:
+            logger.info("  ждём %.0f с и смотрим, остался ли фильм в Jellyfin", GUARD_SECONDS)
+            await asyncio.sleep(GUARD_SECONDS)
+
         async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+            alive = await still_in_library(session, "Movie", "Tmdb", tmdb_id)
+            if alive is None and JELLYFIN_URL and JELLYFIN_API_KEY:
+                logger.warning("Movie «%s»: Jellyfin не ответил — не удаляю (fail-safe)", item_name)
+                return web.json_response({"status": "jellyfin_unavailable"})
+            if alive:
+                logger.info("Movie «%s»: элемент ещё в библиотеке — чистка висяка, Radarr не трогаю",
+                            item_name)
+                return web.json_response({"status": "still_in_library"})
+
             movie = await find_radarr_movie(session, tmdb_id)
             if not movie:
                 logger.warning("Movie «%s» (tmdb=%s) not found in Radarr", item_name, tmdb_id)
@@ -150,7 +202,20 @@ async def handle_webhook(request):
             logger.warning("Sonarr not configured — skipping series «%s»", item_name)
             return web.json_response({"status": "sonarr_not_configured"})
 
+        if GUARD_SECONDS > 0 and JELLYFIN_URL and JELLYFIN_API_KEY:
+            logger.info("  ждём %.0f с и смотрим, остался ли сериал в Jellyfin", GUARD_SECONDS)
+            await asyncio.sleep(GUARD_SECONDS)
+
         async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+            alive = await still_in_library(session, "Series", "Tvdb", tvdb_id)
+            if alive is None and JELLYFIN_URL and JELLYFIN_API_KEY:
+                logger.warning("Series «%s»: Jellyfin не ответил — не удаляю (fail-safe)", item_name)
+                return web.json_response({"status": "jellyfin_unavailable"})
+            if alive:
+                logger.info("Series «%s»: элемент ещё в библиотеке — чистка висяка, Sonarr не трогаю",
+                            item_name)
+                return web.json_response({"status": "still_in_library"})
+
             series = await find_sonarr_series(session, tvdb_id)
             if not series:
                 logger.warning("Series «%s» (tvdb=%s) not found in Sonarr", item_name, tvdb_id)
@@ -183,6 +248,7 @@ async def main():
     logger.info("  Radarr: %s", RADARR_URL or "(not configured)")
     logger.info("  Sonarr: %s", SONARR_URL or "(not configured)")
     logger.info("  DELETE_FILES=%s", DELETE_FILES)
+    logger.info("  Jellyfin: %s | guard %.0f c", JELLYFIN_URL or "(not configured)", GUARD_SECONDS)
     logger.info("=" * 60)
 
     await asyncio.Event().wait()
