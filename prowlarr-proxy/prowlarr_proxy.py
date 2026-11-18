@@ -26,6 +26,9 @@ SKIP_CATEGORIES = [c.strip() for c in SKIP_CATEGORIES if c.strip()]
 SONARR_URL = os.environ.get("SONARR_URL", "http://sonarr:8989").rstrip("/")
 SONARR_API_KEY = os.environ.get("SONARR_API_KEY", "")
 SONARR_CACHE_TTL = int(os.environ.get("SONARR_CACHE_TTL", "120"))
+RADARR_URL = os.environ.get("RADARR_URL", "http://radarr:7878").rstrip("/")
+RADARR_API_KEY = os.environ.get("RADARR_API_KEY", "")
+RADARR_CACHE_TTL = int(os.environ.get("RADARR_CACHE_TTL", "300"))
 
 http_session = None
 
@@ -325,6 +328,40 @@ async def sonarr_episodes(series_id):
     return cached[1] if cached else None
 
 
+async def radarr_get(path, params=None):
+    if not RADARR_API_KEY:
+        return None
+    url = f"{RADARR_URL}/api/v3/{path}"
+    try:
+        async with http_session.get(
+            url, params=params,
+            headers={"X-Api-Key": RADARR_API_KEY},
+            timeout=ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                log(f"[RADARR] {path}: HTTP {resp.status}", level=0)
+                return None
+            return await resp.json()
+    except Exception as e:
+        log(f"[RADARR] {path}: {type(e).__name__}: {e}", level=0)
+        return None
+
+
+_movies_cache = {"ts": 0.0, "items": []}
+
+
+async def radarr_movies():
+    """Список фильмов Radarr (кэш RADARR_CACHE_TTL секунд)."""
+    now = time.monotonic()
+    if _movies_cache["items"] and now - _movies_cache["ts"] < RADARR_CACHE_TTL:
+        return _movies_cache["items"]
+    items = await radarr_get("movie")
+    if items:
+        _movies_cache["ts"] = now
+        _movies_cache["items"] = items
+    return _movies_cache["items"]
+
+
 def clean_name(value):
     value = (value or "").lower().replace("\u0451", "\u0435")
     value = re.sub(r"\(\s*\d{4}\s*\)", " ", value)
@@ -555,16 +592,32 @@ _Y = r'((?:19|20)\d{2})'
 YEAR_BRACKET_RE = re.compile(r'[\[(]\s*' + _Y + r'(?:\s*[-–]\s*' + _Y + r')?\s*[,;\])]')
 # " - 2026 " (Kinozal)  " - 1978-1979 "
 YEAR_DASH_RE = re.compile(r'(?<=\s)[-–]\s+' + _Y + r'(?:\s*[-–]\s*' + _Y + r')?(?=\s|$)')
+# «Плетёный человек | The Wicker Man | 1973 | DVD» — Kinozal/ExKinoRay отделяют год пайпами
+YEAR_PIPE_RE = re.compile(r'\|\s*' + _Y + r'(?:\s*[-–]\s*' + _Y + r')?\s*\|')
+# «… The Wicker Man 2006 DUB, Sub BDRip» — год вообще без разделителей (Kinozal)
+YEAR_STANDALONE_RE = re.compile(r'(?<![\w])((?:19|20)\d{2})(?![\w])')
 
 
-def release_years(title):
-    """Все годы/диапазоны лет, найденные в заголовке: [(от, до), ...]."""
+def release_years(title, exclude_years=None, standalone=False):
+    """Все годы/диапазоны лет, найденные в заголовке: [(от, до), ...].
+
+    Если структурных годов (в скобках, пайпах, « - 2026») нет, берём ОДИНОЧНЫЙ
+    год из середины строки — так Kinozal пишет «… The Wicker Man 2006 DUB».
+    Годы, совпадающие с названием самого фильма («1917», «2012»), исключаем:
+    exclude_years приходит из названий карточки Radarr.
+    """
     out = []
-    for rx in (YEAR_BRACKET_RE, YEAR_DASH_RE):
+    for rx in (YEAR_BRACKET_RE, YEAR_DASH_RE, YEAR_PIPE_RE):
         for m in rx.finditer(title):
             a = int(m.group(1))
             b = int(m.group(2) or a)
             out.append((min(a, b), max(a, b)))
+    if not out and standalone:
+        for m in YEAR_STANDALONE_RE.finditer(title):
+            y = int(m.group(1))
+            if exclude_years and y in exclude_years:
+                continue
+            out.append((y, y))
     return out
 
 
@@ -627,6 +680,92 @@ def drop_foreign_items(root, series, episodes, season):
     return dropped
 
 
+# ======================================================================
+# Защита от однофамильцев для ФИЛЬМОВ
+# Работает как сериальный фильтр, только годов ровно один набор: у фильма нет
+# сезонов, которые выходят в разные годы. Radarr сам отбивает чужие годы
+# («Unknown Movie»), но в интерактивном списке это выглядит как мусор:
+# на «Плетёный муж» прилетали «Плетёный человек» (1973/2006), «Плетёное дерево»
+# (2010) и даже «Одержимость» (Wicker Park, 2004) — трекеры матчат слово «Wicker».
+# ======================================================================
+def movie_names(movie):
+    names = [movie.get("title"), movie.get("originalTitle")]
+    for alias in movie.get("alternateTitles") or []:
+        names.append(alias.get("title"))
+    return [clean_name(n) for n in names if clean_name(n)]
+
+
+def match_movie(query, movies):
+    """Ищем фильм в Radarr по строке q из запроса (fuzzy, порог 0.85)."""
+    q = clean_name(_MOVIE_YEAR_TAIL.sub("", query or ""))
+    if not q:
+        return None
+    best_score, best = 0.0, None
+    for movie in movies:
+        for name in movie_names(movie):
+            if name == q:
+                return movie
+            score = SequenceMatcher(None, name, q).ratio()
+            if q.startswith(name) or name.startswith(q):
+                score = max(score, 0.9)
+            if score > best_score:
+                best_score, best = score, movie
+    return best if best_score >= 0.85 else None
+
+
+def movie_years(movie):
+    years = set()
+    if movie.get("year"):
+        try:
+            years.add(int(movie["year"]))
+        except (TypeError, ValueError):
+            pass
+    return years
+
+
+def movie_title_years(movie):
+    """Числа-годы из названия фильма: «1917», «2012», «1984» — это не дата релиза."""
+    years = set()
+    for name in movie_names(movie):
+        for token in name.split():
+            if token.isdigit() and len(token) == 4:
+                years.add(int(token))
+    return years
+
+
+def foreign_movie_reason(title, movie):
+    """Почему раздача не про этот фильм; None — оставляем."""
+    ok = movie_years(movie)
+    ys = release_years(title, exclude_years=movie_title_years(movie), standalone=True)
+    if ys and ok:
+        tol = YEAR_TOLERANCE
+        if not any(a - tol <= y <= b + tol for a, b in ys for y in ok):
+            return "год %s, у фильма %s" % (
+                "/".join("%d" % a if a == b else "%d-%d" % (a, b) for a, b in ys),
+                ",".join(str(y) for y in sorted(ok)))
+    return None
+
+
+def drop_foreign_movies(root, movie):
+    channel = root.find("channel")
+    if channel is None:
+        return 0
+    dropped = 0
+    for item in list(channel.findall("item")):
+        el = item.find("title")
+        title = (el.text or "") if el is not None else ""
+        try:
+            why = foreign_movie_reason(title, movie)
+        except Exception as e:
+            log(f"[FOREIGN-MOVIE] error on «{title[:80]}»: {type(e).__name__}: {e}", level=0)
+            continue
+        if why:
+            channel.remove(item)
+            dropped += 1
+            log(f"[FOREIGN-MOVIE] выбрасываем «{title[:90]}» — {why}", level=0)
+    return dropped
+
+
 # --- Proxy handler ---
 
 _MOVIE_YEAR_TAIL = re.compile(r"\s+(?:19|20)\d{2}\s*$")
@@ -655,7 +794,8 @@ def _strip_year_for_movie_search(path_qs: str) -> str:
     if not new_q or new_q == q:
         return path_qs
     qs["q"] = new_q
-    return parts.path + "?" + urlencode(qs)
+    # safe="," — категории должны остаться «2000,8000», иначе их не разобрать ниже
+    return parts.path + "?" + urlencode(qs, safe=",")
 
 
 _SECRET_QS = re.compile(r"((?:apikey|api_key|api-key|x-api-key)=)[^&\s]+", re.I)
@@ -710,11 +850,16 @@ async def handle_request(request: web.Request) -> web.Response:
         return web.Response(body=content, status=status, content_type=content_type)
 
     cat_match = re.search(r'[?&]cat=([^&]+)', path_qs)
+    cats = []
     if cat_match:
-        cats = [c.strip() for c in cat_match.group(1).split(",")]
+        from urllib.parse import unquote
+        cats = [c.strip() for c in unquote(cat_match.group(1)).split(",")]
         if any(c in SKIP_CATEGORIES for c in cats):
             log(f"[SKIP] categories {cats} in skip-list", level=0)
             return web.Response(body=content, status=status, content_type=content_type)
+
+    # Radarr ищет фильмы как t=search с категорией 2000 (иногда t=movie)
+    is_movie_search = ("t=movie" in path_qs) or ("t=search" in path_qs and "2000" in cats)
 
     # NEW: парсим season/ep из query для схлопывания диапазонов
     season_q = re.search(r'[?&]season=(\d+)', path_qs)
@@ -742,6 +887,23 @@ async def handle_request(request: web.Request) -> web.Response:
                                   if t is not None and t.text]
         except Exception as e:
             log(f"[FOREIGN] error: {type(e).__name__}: {e}", level=0)
+
+    # Защита от однофамильцев для фильмов (год + толерантность)
+    foreign_movie = 0
+    if YEAR_FILTER and is_movie_search and RADARR_API_KEY:
+        try:
+            q_movie = request.query.get("q", "")
+            f_movie = match_movie(q_movie, await radarr_movies()) if q_movie else None
+            if f_movie:
+                foreign_movie = drop_foreign_movies(root, f_movie)
+                if foreign_movie:
+                    titles = [(t, t.text) for t in
+                              (i.find("title") for i in root.iter("item"))
+                              if t is not None and t.text]
+            else:
+                log(f"[FOREIGN-MOVIE] фильм по запросу «{q_movie[:60]}» не найден", level=0)
+        except Exception as e:
+            log(f"[FOREIGN-MOVIE] error: {type(e).__name__}: {e}", level=0)
 
     # Сезонный поиск (season есть, ep нет): вместо пака целиком отдаём
     # только те серии, которых нет в библиотеке Sonarr.
@@ -800,7 +962,7 @@ async def handle_request(request: web.Request) -> web.Response:
                 log(f"    → «{normalized[:120]}»", level=0)
 
     if not mapping:
-        if foreign:
+        if foreign or foreign_movie:
             return web.Response(
                 body=ET.tostring(root, encoding="utf-8", xml_declaration=True),
                 status=200, content_type="application/xml")
