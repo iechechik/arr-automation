@@ -328,6 +328,27 @@ async def sonarr_episodes(series_id):
     return cached[1] if cached else None
 
 
+_cut_cache = {}
+
+
+async def sonarr_cutoff_unmet(series_id):
+    """id серий, у которых файл НИЖЕ cutoff профиля (считает сам Sonarr).
+
+    Нужно, чтобы доказать: пак содержит серию, у которой файл уже достиг cutoff,
+    значит Sonarr его гарантированно отклонит (UpgradeDiskSpecification).
+    """
+    now = time.monotonic()
+    cached = _cut_cache.get(series_id)
+    if cached and now - cached[0] < SONARR_CACHE_TTL:
+        return cached[1]
+    data = await sonarr_get("wanted/cutoff", {"seriesId": series_id, "pageSize": 1000})
+    if not isinstance(data, dict):
+        return cached[1] if cached else None
+    ids = {e.get("id") for e in (data.get("records") or []) if e.get("id")}
+    _cut_cache[series_id] = (now, ids)
+    return ids
+
+
 async def radarr_get(path, params=None):
     if not RADARR_API_KEY:
         return None
@@ -541,13 +562,28 @@ def plan_item(title, season, need, series):
     return [(new_title, factor)]
 
 
-def rewrite_items(root, season, need, series):
+def pack_numbers(title, season, series):
+    """Номера серий, которые содержит пак (после нормализации названия)."""
+    base = title
+    if CYR_RE.search(title):
+        try:
+            base = normalize_title(title)
+        except Exception:
+            base = title
+    if not item_matches_series(base, series):
+        return set()
+    span = episode_span(base, season)
+    return set(span[2]) if span else set()
+
+
+def rewrite_items(root, season, need, series, safe_numbers=None):
     """Переписывает item'ы паков. None — если ничего менять не пришлось."""
     channel = root.find("channel")
     if channel is None:
         return None
     old_items = list(channel.findall("item"))
     new_items = []
+    dropped = []          # паки, выброшенные как «нужных серий нет»
     changed = False
     for item in old_items:
         title_el = item.find("title")
@@ -559,6 +595,7 @@ def rewrite_items(root, season, need, series):
         changed = True
         if not plan:
             log(f"[SEASON] выбрасываем «{title[:90]}» — нужных серий нет", level=0)
+            dropped.append((item, pack_numbers(title, season, series)))
             continue
         guid_el = item.find("guid")
         base_guid = (guid_el.text or title) if guid_el is not None else title
@@ -569,7 +606,23 @@ def rewrite_items(root, season, need, series):
             set_guid(it, base_guid, idx)
             log(f"[SEASON] «{title[:70]}» -> «{new_title[:70]}» x{factor:.3f}", level=0)
             new_items.append(it)
+    # Ни одного полезного пака не осталось, а интерактивный поиск должен что-то
+    # показать: возвращаем паки, в которых есть серия с файлом НЕ ниже cutoff.
+    # Sonarr такие отклоняет на первом же эпизоде с достигнутым cutoff, то есть
+    # схватить их нельзя — они только для глаз.
+    if changed and not new_items and safe_numbers:
+        kept = 0
+        for item, pack in dropped:
+            if pack & safe_numbers:
+                new_items.append(item)
+                kept += 1
+        if kept:
+            log(f"[SEASON] нужных серий не нашлось — возвращаем {kept} пак(ов) "
+                f"только для показа: в них есть серии с файлом не ниже cutoff", level=0)
+
     if not changed:
+        return None
+    if new_items and set(id(i) for i in new_items) == set(id(i) for i in old_items):
         return None
     for it in old_items:
         channel.remove(it)
@@ -916,7 +969,14 @@ async def handle_request(request: web.Request) -> web.Response:
                 if episodes is not None:
                     need = missing_in_season(episodes, query_season)
                     if need:
-                        new_xml = rewrite_items(root, query_season, need, series)
+                        cut_unmet = await sonarr_cutoff_unmet(series["id"])
+                        safe = set()
+                        if cut_unmet is not None:
+                            safe = {e["episodeNumber"] for e in episodes
+                                    if e.get("seasonNumber") == query_season
+                                    and e.get("hasFile")
+                                    and e.get("id") not in cut_unmet}
+                        new_xml = rewrite_items(root, query_season, need, series, safe)
                         if new_xml:
                             log(f"[SEASON] «{series.get('title')}» S{query_season}: "
                                 f"нет серий {sorted(need)}", level=0)
