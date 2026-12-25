@@ -30,6 +30,7 @@ LG-телевизоры, Jellyfin), но всё переносимо — пут�
 | `jelly-arr-reaper/` | свой контейнер, вебхук от Jellyfin | удалил фильм/сериал в Jellyfin → он удалён из *arr и с диска |
 | `tv_jelly_launcher/` | свой контейнер, host network | телевизор включился → на нём сам открывается Jellyfin |
 | `prowlarr-proxy/` | контейнер-прокси перед Prowlarr | сужает сезонный пак до недостающих серий, чистит категории, нормализует названия релизов |
+| `cf-glue/` | контейнер-прокладка между Prowlarr и трекерами за Cloudflare | Kinozal и RuTracker: челлендж решает Solverr, Prowlarr получает готовую страницу (повтор запроса с его cookie Cloudflare больше не пускает) |
 | `sonarr-proxy/`, `radarr-proxy/`, `common-arr-proxy/` | контейнеры-прокси перед метадата-API | русские названия, описания и постеры; уточнение запроса правилами и, если нужно, LLM |
 
 Пример обвязки — `docker-compose.example.yaml` (ключи заменены на `xxxxxxxx`).
@@ -347,6 +348,63 @@ LLM и веб-поиск идут через один шлюз (`FREELMAPI_URL`)
 RuTor, а кастом заставляет RuTor вообще отвечать на запросы. Без прокси Sonarr
 снова начнёт ругаться `Unknown Series` на релизах Kinozal и NoNaMe, потому что их
 формат (`Медленные лошади (Хромые кони) Slow Horses ...`) Sonarr не понимает.
+
+### Cloudflare-трекеры: прокладка cf-glue (Kinozal, RuTracker)
+
+Cloudflare на kinozal.guru и rutracker.net отдаёт челлендж («Just a moment...»), который
+Prowlarr сам пройти не может. Штатный путь Prowlarr — отправить запрос решателю
+(FlareSolverr/Solverr), получить оттуда cookie и User-Agent, а потом **повторить** свой
+запрос уже с ними. Современный Cloudflare такой повтор снова режет 403, и Prowlarr пишет
+`Unable to access ..., blocked by CloudFlare Protection.` (upstream issue #2937; PR, который
+предлагал брать готовый ответ решателя, отклонён: «Prowlarr не будет использовать
+FlareSolverr как прямой прокси»).
+
+`cf-glue` — маленький HTTP-сервер между Prowlarr и трекером. Prowlarr ходит в него обычным
+HTTP: `http://cf-glue:8888/<site>/<path>` (`/kinozal/...`, `/rutracker/...`). На каждый сайт
+прокладка держит одну сессию Solverr (это браузер), сама проходит челлендж, сама логинится
+и отдаёт Prowlarr уже готовую страницу — повторного запроса с cookie нет вообще.
+
+Что умеет:
+
+- один контейнер на все сайты: маршрут по первому сегменту пути, новый сайт — это блок в
+  `config.json` (upstream, кодировка, поля формы входа, признак «страница логина»);
+- вход: если в ответе есть признак страницы логина (`logged_out_marker`), прокладка
+  отправляет POST на форму входа и повторяет запрос; если Solverr закрыл сессию по простою
+  (у него сборщик на 30 минут) — следующий запрос создаёт её заново и логинится сам;
+- кэш GET-ответов на сайт (`cache_ttl_s`, по умолчанию час); запросы к одному сайту идут
+  по очереди (браузер сессии всё равно один), к разным — параллельно;
+- `GET /healthz` — залогинен ли сайт, когда был последний ответ, сколько записей в кэше.
+
+Файлы: `cf-glue/glue.py` (весь сервер, только стандартная библиотека Python),
+`cf-glue/Dockerfile` (python:3.12-slim), `cf-glue/config.example.json` (креды — `xxxxxxxx`),
+`cf-glue/kinozal-glue.yml` — кастомное определение индексатора Kinozal для Prowlarr.
+
+**Установка:**
+
+1. Скопировать `cf-glue/` в `/opt/docker-compose/configs/cf-glue`; из `config.example.json`
+   сделать `config.json` и вписать туда свои логин/пароль Kinozal и RuTracker.
+2. Добавить сервис `cf-glue` в `docker-compose.yaml` (блок есть в
+   `docker-compose.example.yaml`) и поднять его: `docker compose up -d cf-glue`.
+   Порт `8888:8888` публикуется, потому что на него ссылается Base URL индексатора
+   RuTracker — так ссылки на раздачи в UI Prowlarr открываются из браузера.
+3. Kinozal: положить `cf-glue/kinozal-glue.yml` в
+   `/opt/docker-compose/configs/prowlarr/Definitions/Custom/`, перезапустить Prowlarr,
+   добавить индексатор **Kinozal (glue)** — **без тега FlareSolverr** (тег не нужен: челлендж
+   решает прокладка). Старый индексатор Kinozal выключить.
+4. RuTracker — встроенный индексатор Prowlarr (это C#, не YAML): поменять ему Base URL на
+   `http://<адрес хоста>:8888/rutracker/` (адрес должен быть доступен и из Prowlarr, и из
+   браузера, например `misc.chech`), убрать тег FlareSolverr и включить **Use Magnet Links**.
+
+**Почему только магниты.** `.torrent` через прокладку не скачать: решатель — это браузер,
+а на файл (download.php) браузер запускает загрузку и страницы не возвращает. Поэтому
+Kinozal сделан на магнитах (`kinozal-glue.yml` берёт инфохеш из `get_srv_details.php`), а
+RuTracker переключён настройкой «Use Magnet Links». Обновления и учёт passkey/ratio при этом
+не ведутся — при домашнем использовании без раздачи это ни на что не влияет.
+
+**Проверка без Prowlarr:** `curl http://<cf-glue>:8888/healthz`,
+`curl 'http://<cf-glue>:8888/kinozal/browse.php?c=0&s=matrix'` — 200 и страница с раздачами;
+повтор того же запроса мгновенный (`X-CFGlue-Cache: hit`). Первый запрос после простоя
+занимает 15–30 с (челлендж + логин), дальше кэш и живая сессия.
 
 ### Сертификаты и бандл
 

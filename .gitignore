@@ -22,3 +22,6 @@ key.pem
 ca-bundle.crt
 proxy.py-nocach
 .git/
+
+# cf-glue: рабочий конфиг с логинами трекеров (в репозитории только config.example.json)
+cf-glue/config.json

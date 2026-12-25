@@ -194,6 +194,30 @@ services:
     networks:
       - dockernet
 
+  # ─── Прокладка для Cloudflare-трекеров (Kinozal, RuTracker) ────────────────
+  # Prowlarr ходит в неё обычным HTTP: http://cf-glue:8888/<site>/<path>
+  # (/kinozal/..., /rutracker/...). Внутри — одна сессия Solverr на сайт: проходит
+  # челлендж Cloudflare, логинится и отдаёт Prowlarr готовую страницу.
+  # Порт 8888 публикуется, чтобы ссылки на раздачи в интерфейсе Prowlarr открывались
+  # из браузера (у индексатора RuTracker Base URL задаётся адресом хоста).
+  # config.json (логины трекеров) в репозиторий не входит — делается из config.example.json.
+  cf-glue:
+    build: /opt/docker-compose/configs/cf-glue
+    container_name: cf-glue
+    restart: unless-stopped
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
+      - net.ipv6.conf.default.disable_ipv6=1
+    ports:
+      - "8888:8888"
+    environment:
+      - TZ=Europe/Moscow
+      - SOLVERR_URL=http://solverr:8191/v1
+    volumes:
+      - /opt/docker-compose/configs/cf-glue:/app
+    networks:
+      - dockernet
+
 networks:
   dockernet:
     name: dockernet

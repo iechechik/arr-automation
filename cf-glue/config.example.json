@@ -1,0 +1,33 @@
+{
+  "solverr_url": "http://solverr:8191/v1",
+  "solve_timeout_ms": 120000,
+  "cache_ttl_s": 3600,
+  "port": 8888,
+  "sites": {
+    "kinozal": {
+      "upstream": "https://kinozal.guru",
+      "encoding": "cp1251",
+      "logged_out_marker": "takelogin.php",
+      "login": {
+        "path": "/takelogin.php",
+        "fields": {
+          "username": "xxxxxxxx",
+          "password": "xxxxxxxx"
+        }
+      }
+    },
+    "rutracker": {
+      "upstream": "https://rutracker.net",
+      "encoding": "cp1251",
+      "logged_out_marker": "login_username",
+      "login": {
+        "path": "/forum/login.php",
+        "fields": {
+          "login_username": "xxxxxxxx",
+          "login_password": "xxxxxxxx",
+          "login": "вход"
+        }
+      }
+    }
+  }
+}
