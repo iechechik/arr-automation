@@ -9,7 +9,8 @@ glue держит одну сессию solverr на сайт: проходит 
 Конфиг (CFGLUE_CONFIG, по умолчанию /app/config.json):
 {
   "solverr_url": "http://solverr:8191/v1",
-  "solve_timeout_ms": 120000,
+  "budget_ms": 85000,
+  "attempt_timeout_ms": 45000,
   "cache_ttl_s": 3600,
   "port": 8888,
   "sites": {
@@ -38,6 +39,8 @@ CONFIG_PATH = os.environ.get("CFGLUE_CONFIG", "/app/config.json")
 PORT = int(os.environ.get("PORT", "8888"))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
 MAX_CACHE_ENTRIES = 200
+MIN_LEFT_MS = 15000       # меньше этого остатка бюджета новую попытку не начинаем
+RETRY_RESERVE_MS = 17000  # сколько оставить на повтор, урезая первую попытку
 
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -76,14 +79,15 @@ def _solverr_call(endpoint, payload, timeout_s):
 
 
 class Site:
-    def __init__(self, name, conf, solverr_url, timeout_ms, cache_ttl_s):
+    def __init__(self, name, conf, solverr_url, budget_ms, attempt_ms, cache_ttl_s):
         self.name = name
         self.upstream = conf["upstream"].rstrip("/")
         self.encoding = conf.get("encoding", "utf-8")
         self.login = conf.get("login") or None
         self.marker = conf.get("logged_out_marker") or None
         self.solverr_url = solverr_url
-        self.timeout_ms = int(conf.get("solve_timeout_ms") or timeout_ms)
+        self.budget_ms = int(conf.get("budget_ms") or budget_ms)
+        self.attempt_ms = int(conf.get("attempt_timeout_ms") or attempt_ms)
         self.cache_ttl_s = int(conf.get("cache_ttl_s") or cache_ttl_s)
         self.session = f"cfglue_{name}"
         self.lock = threading.Lock()
@@ -94,27 +98,34 @@ class Site:
         self.cache = {}  # key -> (ts, status, body_bytes)
 
     # -- solverr --------------------------------------------------------
-    def _call(self, cmd, url, post_data=None):
+    def _call(self, cmd, url, post_data=None, cap_ms=None):
+        # одна попытка: не дольше attempt_timeout_ms; cap_ms режет её по остатку бюджета
+        to_ms = self.attempt_ms if not cap_ms else min(int(cap_ms), self.attempt_ms)
+        to_ms = max(1000, to_ms)
         payload = {
             "cmd": cmd,
             "url": url,
-            "maxTimeout": self.timeout_ms,
+            "maxTimeout": to_ms,
             "session": self.session,
         }
         if post_data is not None:
             payload["postData"] = post_data
-        return _solverr_call(self.solverr_url, payload,
-                             self.timeout_ms / 1000 + 30)
+        return _solverr_call(self.solverr_url, payload, to_ms / 1000 + 30)
 
     def _is_logged_out(self, html):
         return bool(self.marker) and self.marker in html
 
-    def _login(self, rid):
+    def _login(self, rid, deadline=None):
         if not self.login:
             raise GlueError("login is not configured for this site")
         url = self.upstream + self.login["path"]
         data = urllib.parse.urlencode(self.login["fields"])
-        sol, err = self._call("request.post", url, data)
+        cap = None
+        if deadline is not None:
+            cap = int((deadline - time.time()) * 1000)
+            if cap < 5000:
+                raise GlueError("no time left in the request budget to log in")
+        sol, err = self._call("request.post", url, data, cap)
         if err:
             raise GlueError(f"login POST failed: {err}")
         html = sol.get("response") or ""
@@ -124,20 +135,44 @@ class Site:
         self.login_time = time.time()
         log.info("[%s] %s: login ok (%s)", rid, self.name, sol.get("url"))
 
-    def _fetch(self, rid, method, target, post_body=None):
+    def _left_ms(self, deadline):
+        return int((deadline - time.time()) * 1000)
+
+    def _call_retry(self, rid, cmd, target, post_body=None, deadline=None):
+        """Solverr call with one retry inside the request budget. A challenge solve
+        can be slow or flaky (solverr is shared with other clients); a repeated
+        attempt usually works, but Prowlarr waits no longer than 100 s."""
+        attempts = 2
+        err = None
+        for attempt in range(1, attempts + 1):
+            cap = self.attempt_ms
+            if deadline is not None:
+                left = self._left_ms(deadline)
+                if left < MIN_LEFT_MS:
+                    log.warning("[%s] %s: budget exhausted before attempt %d (%dms left)",
+                                rid, self.name, attempt, left)
+                    break
+                reserve = RETRY_RESERVE_MS if attempt < attempts else 0  # оставить время на повтор
+                cap = min(self.attempt_ms, left - reserve)
+            sol, err = self._call(cmd, target, post_body, cap)
+            if not err:
+                return sol
+            if attempt < attempts:
+                log.warning("[%s] %s: solverr error on %s (%s), retry %d/%d",
+                            rid, self.name, target, err, attempt + 1, attempts)
+                time.sleep(1)
+        raise GlueError(err or "request budget exhausted")
+
+    def _fetch(self, rid, method, target, post_body=None, deadline=None):
         """One solverr roundtrip; transparently logs in again on a login page."""
         cmd = "request.post" if method == "POST" else "request.get"
-        sol, err = self._call(cmd, target, post_body)
-        if err:
-            raise GlueError(err)
+        sol = self._call_retry(rid, cmd, target, post_body, deadline)
         html = sol.get("response") or ""
         if self._is_logged_out(html):
             log.info("[%s] %s: login page instead of %s -> re-login", rid, self.name, target)
             self.logged_in = False
-            self._login(rid)
-            sol, err = self._call(cmd, target, post_body)
-            if err:
-                raise GlueError(err)
+            self._login(rid, deadline)
+            sol = self._call_retry(rid, cmd, target, post_body, deadline)
             html = sol.get("response") or ""
             if self._is_logged_out(html):
                 raise GlueError("still a login page after re-login")
@@ -147,6 +182,8 @@ class Site:
     def handle(self, rid, method, rest_path, query, post_body):
         target = self.upstream + rest_path + (("?" + query) if query else "")
         cache_key = (method, target)
+        # дедлайн до очереди: ожидание чужого запроса по сайту тоже съедает время Prowlarr
+        deadline = time.time() + self.budget_ms / 1000.0
 
         with self.lock:
             if method == "GET" and self.cache_ttl_s > 0:
@@ -154,7 +191,7 @@ class Site:
                 if hit and (time.time() - hit[0]) < self.cache_ttl_s:
                     self.last_ok = time.time()
                     return hit[1], hit[2], "hit"
-            sol, html = self._fetch(rid, method, target, post_body)
+            sol, html = self._fetch(rid, method, target, post_body, deadline)
             status = sol.get("status") or 200
             if not isinstance(status, int) or not (100 <= status <= 599):
                 status = 200
@@ -188,11 +225,12 @@ def load_config(path):
 
 CFG = load_config(CONFIG_PATH)
 SOLVERR_URL = os.environ.get("SOLVERR_URL") or CFG.get("solverr_url", "http://solverr:8191/v1")
-TIMEOUT_MS = int(CFG.get("solve_timeout_ms", 120000))
+BUDGET_MS = int(CFG.get("budget_ms", 85000))            # весь запрос целиком (< таймаута Prowlarr 100 с)
+ATTEMPT_MS = int(CFG.get("attempt_timeout_ms", 45000))  # одна попытка у solverr
 CACHE_TTL_S = int(CFG.get("cache_ttl_s", 3600))
 if CFG.get("port"):
     PORT = int(CFG["port"])
-SITES = {name: Site(name, conf, SOLVERR_URL, TIMEOUT_MS, CACHE_TTL_S)
+SITES = {name: Site(name, conf, SOLVERR_URL, BUDGET_MS, ATTEMPT_MS, CACHE_TTL_S)
          for name, conf in CFG["sites"].items()}
 
 
@@ -281,9 +319,9 @@ def main():
     log.info("cf-glue starting: port=%d solverr=%s sites=%s", PORT, SOLVERR_URL,
              ", ".join(sorted(SITES)))
     for name, s in SITES.items():
-        log.info("  site %s: upstream=%s encoding=%s login=%s session=%s timeout=%dms cache=%ds",
+        log.info("  site %s: upstream=%s encoding=%s login=%s session=%s budget=%dms attempt=%dms cache=%ds",
                  name, s.upstream, s.encoding,
-                 s.login["path"] if s.login else "no", s.session, s.timeout_ms, s.cache_ttl_s)
+                 s.login["path"] if s.login else "no", s.session, s.budget_ms, s.attempt_ms, s.cache_ttl_s)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     server.daemon_threads = True
     try:

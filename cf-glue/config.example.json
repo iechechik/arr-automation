@@ -1,6 +1,5 @@
 {
   "solverr_url": "http://solverr:8191/v1",
-  "solve_timeout_ms": 120000,
   "cache_ttl_s": 3600,
   "port": 8888,
   "sites": {
@@ -29,5 +28,7 @@
         }
       }
     }
-  }
+  },
+  "budget_ms": 85000,
+  "attempt_timeout_ms": 45000
 }
